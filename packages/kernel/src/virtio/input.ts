@@ -110,13 +110,27 @@ function encodeBitmap(bits: readonly number[], target: Uint8Array): number {
   return maxByte;
 }
 
+const DEFAULT_EV_BITS: Readonly<Record<number, readonly number[]>> = {
+  // EV_KEY (1): standard keyboard keys 1..248 + mouse buttons BTN_LEFT..BTN_TASK (272..276).
+  1: [
+    ...Array.from({ length: 248 }, (_, i) => i + 1),
+    272,
+    273,
+    274,
+    275,
+    276,
+  ],
+  // EV_REL (2): REL_X (0), REL_Y (1), REL_HWHEEL (6), REL_WHEEL (8).
+  2: [0, 1, 6, 8],
+};
+
 function lookupEvBits(
   evBits: VirtioInputOptions["evBits"],
   subsel: number,
 ): readonly number[] | undefined {
-  if (!evBits) return undefined;
-  if (evBits instanceof Map) return evBits.get(subsel);
-  return (evBits as Readonly<Record<number, readonly number[]>>)[subsel];
+  const table = evBits ?? DEFAULT_EV_BITS;
+  if (table instanceof Map) return table.get(subsel);
+  return (table as Readonly<Record<number, readonly number[]>>)[subsel];
 }
 
 function lookupAbsInfo(
