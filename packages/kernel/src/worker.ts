@@ -2,6 +2,78 @@
 
 import { listen_endpoint, post_endpoint } from "./endpoint.ts";
 import { create_wasm_halt } from "./kernel-halt.ts";
+
+interface ExecModuleCacheEntry {
+  byteLength: number;
+  module: WebAssembly.Module;
+  minimum: number;
+  rawMaximum: number;
+  dynamicTemplate?: {
+    table: ReturnType<typeof read_wasm_main_table>;
+    signatures: Map<string, string>;
+    tagSignatures: ReadonlyMap<string, string>;
+    functionMetadata: ReadonlyMap<string, { signature: string; imported: boolean }>;
+    privateExports: ReadonlySet<string>;
+  };
+}
+
+const MAX_EXEC_MODULE_BYTES = 256 * 1024 * 1024;
+const EXEC_MODULE_CACHE_MAX = 8;
+const EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+const execModuleCache = new Map<string, ExecModuleCacheEntry>();
+let execModuleCacheBytes = 0;
+
+function digestBytes(bytes: Uint8Array): string {
+  // Fast 128-bit full-buffer digest (4 independent lanes + byte length) so we
+  // never retain multi-megabyte raw Wasm buffers inside every Worker cache.
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  let h3 = 0x85ebca6b >>> 0;
+  let h4 = 0xc2b2ae35 >>> 0;
+  const n = bytes.byteLength;
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, n >>> 2);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    h1 = Math.imul(h1 ^ w, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((w >>> 16) | (w << 16)), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (w + i), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ ((w << 7) | (w >>> 25)), 0x27d4eb2f) >>> 0;
+  }
+  for (let i = words.length << 2; i < n; i++) {
+    const b = bytes[i]!;
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (b * 17), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ (b ^ (i & 0xff)), 0x27d4eb2f) >>> 0;
+  }
+  return `${n.toString(16)}:${h1.toString(16)}:${h2.toString(16)}:${h3.toString(16)}:${h4.toString(16)}`;
+}
+
+function cloneDynamicTemplate(
+  template: NonNullable<ExecModuleCacheEntry["dynamicTemplate"]>,
+): NonNullable<ExecModuleCacheEntry["dynamicTemplate"]> {
+  return {
+    table: { ...template.table },
+    signatures: new Map(template.signatures),
+    tagSignatures: new Map(template.tagSignatures),
+    functionMetadata: new Map(template.functionMetadata),
+    privateExports: new Set(template.privateExports),
+  };
+}
+
+function evictExecModuleCache(neededBytes: number): void {
+  while (
+    execModuleCache.size > 0 &&
+    (execModuleCache.size >= EXEC_MODULE_CACHE_MAX ||
+      execModuleCacheBytes + neededBytes > EXEC_MODULE_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = execModuleCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = execModuleCache.get(oldestKey);
+    execModuleCache.delete(oldestKey);
+    if (oldest) execModuleCacheBytes -= oldest.byteLength;
+  }
+}
 import { platform } from "./platform.ts";
 import { request_remote_memory, type RemoteMemoryMessage } from "./remote-memory.ts";
 import {
@@ -1627,9 +1699,7 @@ function user_imports({
       context.dynamic.worker_snapshot = dynamic.copyInitialWorkerReplay();
     }
     if (
-      WebAssembly.Module.imports(context.module).some(
-        (entry) => entry.module === "linux_user_poll" || entry.module === "linux_user_poll",
-      )
+      WebAssembly.Module.imports(context.module).some((entry) => entry.module === "linux_user_poll")
     ) {
       const abi = created.exports.__wasm_user_poll_abi;
       assert(
@@ -1769,8 +1839,10 @@ function user_imports({
       compile_begin(size) {
         pending_module_bytes = null;
         pending = null;
+        const requested = size >>> 0;
+        if (requested > MAX_EXEC_MODULE_BYTES) return -12; // out of memory
         try {
-          pending_module_bytes = new Uint8Array(size >>> 0);
+          pending_module_bytes = new Uint8Array(requested);
           return 0;
         } catch {
           return -12; // out of memory
@@ -1785,12 +1857,31 @@ function user_imports({
         if (!bytes) return -22; // invalid argument
 
         const rlimit_pages = maximum_memory_pages >>> 0;
-        let module: WebAssembly.Module;
-        let minimum: number;
-        let maximum: number;
+        let module!: WebAssembly.Module;
+        let minimum = 0;
+        let maximum = 0;
         let dynamic: UserContext["dynamic"];
         let contextTransformMeta: Map<string, unknown> | undefined;
         let contextExecSab: SharedArrayBuffer | undefined;
+        const canUseExecCache = !workerImportProviders.some(
+          (p) => typeof p.provider.transformModule === "function",
+        );
+        const cacheKey = canUseExecCache ? `${kernel_address}:${digestBytes(bytes)}` : "";
+        const cached = canUseExecCache ? execModuleCache.get(cacheKey) : undefined;
+        if (cached && cached.byteLength === bytes.byteLength) {
+          execModuleCache.delete(cacheKey);
+          execModuleCache.set(cacheKey, cached);
+          module = cached.module;
+          minimum = cached.minimum;
+          maximum = Math.min(cached.rawMaximum, rlimit_pages);
+          if (cached.dynamicTemplate) {
+            dynamic = {
+              ...cloneDynamicTemplate(cached.dynamicTemplate),
+              process_state: create_dynamic_process_state(),
+              active_workers: create_dynamic_active_workers(),
+            };
+          }
+        } else {
         try {
           const globals: WasmGlobalImport[] = [];
           const memories = read_wasm_memories(bytes, globals);
@@ -1818,10 +1909,7 @@ function user_imports({
           )
             return -8;
           if (
-            WebAssembly.Module.imports(module).some(
-              (entry) =>
-                entry.module === "linux_user_poll" || entry.module === "linux_user_poll",
-            )
+            WebAssembly.Module.imports(module).some((entry) => entry.module === "linux_user_poll")
           ) {
             const exports = get_kernel_instance().exports;
             if (
@@ -1833,18 +1921,23 @@ function user_imports({
           }
 
           minimum = Number(memory_import.type.minimum);
-          maximum = Math.min(Number(memory_import.type.maximum), rlimit_pages);
+          const rawMaximum = Number(memory_import.type.maximum);
+          maximum = Math.min(rawMaximum, rlimit_pages);
           let finalBytes: Uint8Array<ArrayBuffer> = bytes as Uint8Array<ArrayBuffer>;
+          let dynamicTemplate: ExecModuleCacheEntry["dynamicTemplate"] | undefined;
           if (dynamic_profile) {
             const table = read_wasm_main_table(bytes);
             const metadata = prepare_dylink_call_metadata(bytes, true);
             finalBytes = metadata.bytes as Uint8Array<ArrayBuffer>;
-            dynamic = {
+            dynamicTemplate = {
               table,
               signatures: metadata.signatures.exports,
               tagSignatures: metadata.signatures.tagExports,
               functionMetadata: metadata.functions,
               privateExports: metadata.privateExports,
+            };
+            dynamic = {
+              ...dynamicTemplate,
               process_state: create_dynamic_process_state(),
               active_workers: create_dynamic_active_workers(),
             };
@@ -1878,8 +1971,25 @@ function user_imports({
           if (transformMeta) {
             contextTransformMeta = transformMeta;
           }
+          if (canUseExecCache && bytes.byteLength <= EXEC_MODULE_CACHE_MAX_BYTES) {
+            const existing = execModuleCache.get(cacheKey);
+            if (existing) {
+              execModuleCache.delete(cacheKey);
+              execModuleCacheBytes -= existing.byteLength;
+            }
+            evictExecModuleCache(bytes.byteLength);
+            execModuleCache.set(cacheKey, {
+              byteLength: bytes.byteLength,
+              module,
+              minimum,
+              rawMaximum,
+              dynamicTemplate,
+            });
+            execModuleCacheBytes += bytes.byteLength;
+          }
         } catch {
           return -8; // exec format error
+        }
         }
 
         if (maximum < minimum) return -12; // out of memory
