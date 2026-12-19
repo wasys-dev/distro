@@ -3,7 +3,7 @@
 import { listen_endpoint, post_endpoint } from "./endpoint.ts";
 import { create_wasm_halt } from "./kernel-halt.ts";
 
-interface ExecModuleCacheEntry {
+export interface SharedExecModuleEntry {
   byteLength: number;
   module: WebAssembly.Module;
   minimum: number;
@@ -17,11 +17,29 @@ interface ExecModuleCacheEntry {
   };
 }
 
+type ExecModuleCacheEntry = SharedExecModuleEntry;
+
 const MAX_EXEC_MODULE_BYTES = 256 * 1024 * 1024;
 const EXEC_MODULE_CACHE_MAX = 8;
 const EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const execModuleCache = new Map<string, ExecModuleCacheEntry>();
 let execModuleCacheBytes = 0;
+
+function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][]): void {
+  if (!entries?.length) return;
+  for (const [key, entry] of entries) {
+    if (!entry || entry.byteLength > EXEC_MODULE_CACHE_MAX_BYTES) continue;
+    const existing = execModuleCache.get(key);
+    if (existing) {
+      execModuleCache.delete(key);
+      execModuleCacheBytes -= existing.byteLength;
+    } else {
+      evictExecModuleCache(entry.byteLength);
+    }
+    execModuleCache.set(key, entry);
+    execModuleCacheBytes += entry.byteLength;
+  }
+}
 
 function digestBytes(bytes: Uint8Array): string {
   // Fast 128-bit full-buffer digest (4 independent lanes + byte length) so we
@@ -275,10 +293,17 @@ export interface InitMessage {
   fork_profile?: ForkProfileRequest;
   dylink_memory_grants?: readonly DylinkMemoryGrant[];
   worker_import_providers?: readonly WorkerImportProviderDescriptor[];
+  exec_module_cache?: readonly [string, SharedExecModuleEntry][];
 }
 export interface PrewarmMessage {
   type: "prewarm";
   worker_import_providers?: readonly WorkerImportProviderDescriptor[];
+  exec_module_cache?: readonly [string, SharedExecModuleEntry][];
+}
+export interface ExecModuleCachePutMessage {
+  type: "exec_module_cache_put";
+  key: string;
+  entry: SharedExecModuleEntry;
 }
 export interface ForwardedInitMessage {
   type: "forwarded_init";
@@ -289,6 +314,7 @@ export interface ForwardedInitMessage {
   fork_profile?: ForkProfileRequest;
   dylink_memory_grants?: readonly DylinkMemoryGrant[];
   worker_import_providers?: readonly WorkerImportProviderDescriptor[];
+  exec_module_cache?: readonly [string, SharedExecModuleEntry][];
 }
 interface AbortWorkerInitMessage {
   type: "abort_init";
@@ -310,6 +336,7 @@ export type WorkerMessage =
   | { type: "fork_profile_init_posted"; queued_ns: number; post_ns: number }
   | { type: "fork_profile_record"; line: string }
   | { type: "worker_extension"; provider: string; message: unknown }
+  | ExecModuleCachePutMessage
   | { type: "boot_console_close" }
   | { type: "terminate_machine"; reason: MachineTerminationReason }
   | { type: "run_on_main"; fn: WasmAddress; arg: WasmAddress }
@@ -1978,14 +2005,24 @@ function user_imports({
               execModuleCacheBytes -= existing.byteLength;
             }
             evictExecModuleCache(bytes.byteLength);
-            execModuleCache.set(cacheKey, {
+            const cacheEntry: SharedExecModuleEntry = {
               byteLength: bytes.byteLength,
               module,
               minimum,
               rawMaximum,
               dynamicTemplate,
-            });
+            };
+            execModuleCache.set(cacheKey, cacheEntry);
             execModuleCacheBytes += bytes.byteLength;
+            try {
+              postMessage({
+                type: "exec_module_cache_put",
+                key: cacheKey,
+                entry: cacheEntry,
+              });
+            } catch {
+              // Cross-worker cache sharing is strictly best-effort.
+            }
           }
         } catch {
           return -8; // exec format error
@@ -2903,8 +2940,19 @@ function start(
 
 listen_endpoint(endpoint, {
   message(raw) {
-    const message = raw as InitMessage | ForwardedInitMessage | PrewarmMessage;
+    const message = raw as
+      | InitMessage
+      | ForwardedInitMessage
+      | PrewarmMessage
+      | ExecModuleCachePutMessage;
+    if (message.type === "exec_module_cache_put") {
+      seedExecModuleCache([[message.key, message.entry]]);
+      return;
+    }
     if (message.type === "prewarm") {
+      if (message.exec_module_cache?.length) {
+        seedExecModuleCache(message.exec_module_cache);
+      }
       if (message.worker_import_providers?.length && !prewarmed_providers) {
         const promise = loadWorkerImportProviders(
           message.worker_import_providers,
@@ -2924,6 +2972,9 @@ listen_endpoint(endpoint, {
     // spawned by another worker receive their InitMessage over this port, which
     // works around a WebKit bug reclaiming shared Wasm memory across JS VMs.
     if (message.type === "forwarded_init") {
+      if (message.exec_module_cache?.length) {
+        seedExecModuleCache(message.exec_module_cache);
+      }
       message.port.onmessage = ({ data }) => {
         message.port.close();
         if (
@@ -2950,6 +3001,9 @@ listen_endpoint(endpoint, {
       return;
     }
 
+    if (message.exec_module_cache?.length) {
+      seedExecModuleCache(message.exec_module_cache);
+    }
     start_with_shared_ack(message);
   },
 });

@@ -28,7 +28,14 @@ import {
   type UserContext,
   wasm_table_get,
 } from "./wasm.ts";
-import type { ForwardedInitMessage, InitMessage, PrewarmMessage, WorkerMessage } from "./worker.ts";
+import type {
+  ExecModuleCachePutMessage,
+  ForwardedInitMessage,
+  InitMessage,
+  PrewarmMessage,
+  SharedExecModuleEntry,
+  WorkerMessage,
+} from "./worker.ts";
 import type { WorkerImportProviderDescriptor } from "./worker-imports.ts";
 import {
   dylink_memory_grants,
@@ -304,6 +311,42 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
   const { devices, plugins } = configured;
   const workers = new Set<WorkerHandle>();
   const STANDBY_POOL_SIZE = 2;
+  const HOST_EXEC_MODULE_CACHE_MAX = 8;
+  const HOST_EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+  const hostExecModuleCache = new Map<string, SharedExecModuleEntry>();
+  let hostExecModuleCacheBytes = 0;
+  const hostExecModuleCacheSnapshot = (): [string, SharedExecModuleEntry][] | undefined =>
+    hostExecModuleCache.size > 0 ? [...hostExecModuleCache.entries()] : undefined;
+  const recordHostExecModule = (key: string, entry: SharedExecModuleEntry): void => {
+    if (!entry || entry.byteLength > HOST_EXEC_MODULE_CACHE_MAX_BYTES) return;
+    const existing = hostExecModuleCache.get(key);
+    if (existing) {
+      hostExecModuleCache.delete(key);
+      hostExecModuleCacheBytes -= existing.byteLength;
+    } else {
+      while (
+        hostExecModuleCache.size > 0 &&
+        (hostExecModuleCache.size >= HOST_EXEC_MODULE_CACHE_MAX ||
+          hostExecModuleCacheBytes + entry.byteLength > HOST_EXEC_MODULE_CACHE_MAX_BYTES)
+      ) {
+        const oldestKey = hostExecModuleCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = hostExecModuleCache.get(oldestKey);
+        hostExecModuleCache.delete(oldestKey);
+        if (oldest) hostExecModuleCacheBytes -= oldest.byteLength;
+      }
+    }
+    hostExecModuleCache.set(key, entry);
+    hostExecModuleCacheBytes += entry.byteLength;
+    const msg: ExecModuleCachePutMessage = { type: "exec_module_cache_put", key, entry };
+    for (const s of standby) {
+      try {
+        s.worker.post(msg);
+      } catch {
+        // Best-effort cache warm.
+      }
+    }
+  };
   interface StandbyWorker {
     worker: WorkerHandle;
     claim(handlers: { on_message(raw: unknown): void; on_error(error: Error): void }): void;
@@ -343,6 +386,8 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
       workers.add(entry.worker);
     }
     standby.length = 0;
+    hostExecModuleCache.clear();
+    hostExecModuleCacheBytes = 0;
     finish_promise = (async () => {
       const device_closes = devices.map((device) => close_virtio_device(device));
       for (const result of await Promise.allSettled(device_closes)) {
@@ -485,11 +530,13 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
       };
       standby.push(entry);
       try {
+        const execCache = hostExecModuleCacheSnapshot();
         worker.post({
           type: "prewarm",
           ...(options.workerImportProviders?.length
             ? { worker_import_providers: options.workerImportProviders }
             : {}),
+          ...(execCache ? { exec_module_cache: execCache } : {}),
         } satisfies PrewarmMessage);
       } catch {
         const idx = standby.indexOf(entry);
@@ -563,6 +610,9 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
                 void fail(error);
               }
               break;
+            case "exec_module_cache_put":
+              recordHostExecModule(message.key, message.entry);
+              break;
             case "boot_console_write":
               boot_console_write(message.message);
               break;
@@ -621,14 +671,16 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
           init.user_copy_status && !init.shared_user_prepare ? next_copy_fault() : null;
         if (init.user_copy_status && !init.shared_user_prepare)
           mark_copy_timeout(init.user_copy_status, copy_fault);
+        const execCache = hostExecModuleCacheSnapshot();
         post_worker_init(
           workers,
           worker,
-          copy_fault || memoryGrants
+          copy_fault || memoryGrants || execCache
             ? {
                 ...init,
                 ...(copy_fault ? { copy_fault } : {}),
                 ...(memoryGrants ? { dylink_memory_grants: memoryGrants } : {}),
+                ...(execCache ? { exec_module_cache: execCache } : {}),
               }
             : init,
           init.type === "forwarded_init" ? [init.port] : undefined,
