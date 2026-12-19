@@ -437,12 +437,27 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
     remote_memory = new RemoteMemoryRegistry(wasm_memory);
     const memory_registry = remote_memory;
 
+    const bootArgList = [...configured.args];
+    if (cpus === 1) {
+      const fastBootDefaults = [
+        ["rcupdate.rcu_expedited=", "rcupdate.rcu_expedited=1"],
+        ["dhash_entries=", "dhash_entries=4096"],
+        ["ihash_entries=", "ihash_entries=4096"],
+        ["thash_entries=", "thash_entries=1024"],
+        ["uhash_entries=", "uhash_entries=256"],
+      ] as const;
+      for (const [prefix, arg] of fastBootDefaults) {
+        if (!bootArgList.some((a) => a.startsWith(prefix))) {
+          bootArgList.push(arg);
+        }
+      }
+    }
     const devicetree: DeviceTreeNode = {
       "#address-cells": memory_type.address === "i64" ? 2 : 1,
       "#size-cells": memory_type.address === "i64" ? 2 : 1,
       chosen: {
         "rng-seed": crypto.getRandomValues(new Uint8Array(64)),
-        bootargs: `console=hvc0 ${configured.args.join(" ")}`,
+        bootargs: bootArgList.length > 0 ? `console=hvc0 ${bootArgList.join(" ")}` : "console=hvc0",
         ncpus: cpus,
       },
       aliases: {},
