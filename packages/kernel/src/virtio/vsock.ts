@@ -67,12 +67,19 @@ function concat_bytes(chunks: Uint8Array[]) {
 
 /** A stream connection between this process and a guest, over vsock. */
 export interface VsockConnection {
+  readonly localPort: number;
+  readonly remotePort: number;
+  readonly closed: Promise<void>;
   /** Reads the next chunk; an empty chunk means the read side reached EOF. */
   read(): Promise<Uint8Array>;
   /** Reads `length` bytes, or fewer if the read side reaches EOF first. */
   readExactly(length: number): Promise<Uint8Array>;
   /** Writes data, waiting for credit when the peer's buffer is full. */
   write(data: Uint8Array): Promise<void>;
+  /** Writes queued bytes and shuts down the host send side (half-close). */
+  shutdownSend(): Promise<void>;
+  /** Aborts the connection with RST and discards queued data. */
+  reset(): void;
   /** Closes the connection. */
   close(): void;
 }
@@ -125,16 +132,21 @@ interface VsockConnectionController {
 
 interface VsockConnectionOps {
   send(op: number, flags: number, payload: Uint8Array, fwd_cnt: number): boolean;
+  maxPayload(): number;
   close(): void;
   reset(): void;
 }
 
-function create_vsock_connection(ops: VsockConnectionOps): VsockConnectionController {
+function create_vsock_connection(
+  ops: VsockConnectionOps,
+  endpoint: VsockEndpoint,
+): VsockConnectionController {
   const read_buffer: Uint8Array[] = [];
   const read_waiters: ((value: Uint8Array) => void)[] = [];
   const credit_waiters: (() => void)[] = [];
   const { promise: closed_promise, resolve: resolve_closed } = Promise.withResolvers<void>();
   let closed = false;
+  let local_shutdown_send = false;
   let peer_shutdown = 0;
   let bytes_read = 0;
   let bytes_received = 0;
@@ -215,13 +227,16 @@ function create_vsock_connection(ops: VsockConnectionOps): VsockConnectionContro
   }
 
   async function write_serialized(data: Uint8Array) {
+    if (local_shutdown_send) throw new Error("vsock send side is shut down");
     let offset = 0;
     while (offset < data.byteLength) {
       if (closed) throw new Error("vsock connection is closed");
+      if (local_shutdown_send) throw new Error("vsock send side is shut down");
       if (peer_shutdown & VsockShutdown.RCV) throw new Error("vsock peer stopped receiving");
       const used = (bytes_written - peer_fwd_cnt) >>> 0;
       const available = Math.max(0, peer_buf_alloc - used);
-      const n = Math.min(MAX_VSOCK_PAYLOAD, available, data.byteLength - offset);
+      const maxPayload = ops.maxPayload();
+      const n = Math.min(maxPayload, available, data.byteLength - offset);
       if (n === 0 || !ops.send(VsockOp.RW, 0, data.subarray(offset, offset + n), bytes_read)) {
         await new Promise<void>((resolve) => credit_waiters.push(resolve));
         continue;
@@ -238,7 +253,33 @@ function create_vsock_connection(ops: VsockConnectionOps): VsockConnectionContro
     return result;
   }
 
+  async function shutdown_send_serialized() {
+    while (!closed && !local_shutdown_send) {
+      if (ops.send(VsockOp.SHUTDOWN, VsockShutdown.SEND, new Uint8Array(), bytes_read)) {
+        local_shutdown_send = true;
+        return;
+      }
+      await new Promise<void>((resolve) => credit_waiters.push(resolve));
+    }
+  }
+
+  function shutdownSend(): Promise<void> {
+    const result = write_tail.then(() => shutdown_send_serialized());
+    write_tail = result.catch(() => {});
+    return result;
+  }
+
+  function doReset() {
+    if (closed) return;
+    read_buffer.length = 0;
+    ops.reset();
+    close_from_peer();
+  }
+
   const connection: VsockConnection = {
+    localPort: endpoint.local_port,
+    remotePort: endpoint.peer_port,
+    closed: closed_promise,
     read() {
       return queue_read(read);
     },
@@ -246,6 +287,8 @@ function create_vsock_connection(ops: VsockConnectionOps): VsockConnectionContro
       return queue_read(() => readExactly(length));
     },
     write,
+    shutdownSend,
+    reset: doReset,
     close() {
       if (closed) return;
       ops.close();
@@ -254,11 +297,7 @@ function create_vsock_connection(ops: VsockConnectionOps): VsockConnectionContro
   };
   connection_lifecycle.set(connection, {
     closed: closed_promise,
-    reset() {
-      if (closed) return;
-      read_buffer.length = 0;
-      ops.reset();
-    },
+    reset: doReset,
   });
 
   return {
@@ -357,7 +396,9 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
   new VsockConfig(config).guest_cid = guestCid;
 
   const rx_buffers: VirtqueueChain[] = [];
+  let rx_head = 0;
   const pending_packets: VsockQueuedPacket[] = [];
+  let pending_head = 0;
   const connections = new Map<string, VsockConnectionState>();
   const active_ports = new Map<number, number>();
   const listeners = new Map<number, VsockListenerState>();
@@ -384,10 +425,48 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     throw new Error("no local vsock ports available");
   }
 
+  function peek_rx_chain(): VirtqueueChain | undefined {
+    return rx_head < rx_buffers.length ? rx_buffers[rx_head] : undefined;
+  }
+
+  function shift_rx_chain(): VirtqueueChain {
+    const chain = rx_buffers[rx_head++]!;
+    if (rx_head >= rx_buffers.length) {
+      rx_buffers.length = 0;
+      rx_head = 0;
+    } else if (rx_head >= 64) {
+      rx_buffers.splice(0, rx_head);
+      rx_head = 0;
+    }
+    return chain;
+  }
+
+  function shift_pending_packet(): VsockQueuedPacket {
+    const packet = pending_packets[pending_head++]!;
+    if (pending_head >= pending_packets.length) {
+      pending_packets.length = 0;
+      pending_head = 0;
+    } else if (pending_head >= 64) {
+      pending_packets.splice(0, pending_head);
+      pending_head = 0;
+    }
+    return packet;
+  }
+
+  function current_max_payload(): number {
+    const head = peek_rx_chain();
+    if (!head) return MAX_VSOCK_PAYLOAD;
+    const [desc, next_desc] = head;
+    if (!desc || !desc.writable || next_desc || desc.array.byteLength <= VsockHeader.size) {
+      return MAX_VSOCK_PAYLOAD;
+    }
+    return Math.min(MAX_GUEST_PAYLOAD, desc.array.byteLength - VsockHeader.size);
+  }
+
   function flush_rx() {
     const data_queue_was_full = queued_packets >= MAX_PENDING_DATA_PACKETS;
-    while (pending_packets.length > 0) {
-      const packet = pending_packets[0]!;
+    while (pending_head < pending_packets.length) {
+      const packet = pending_packets[pending_head]!;
       const stale =
         (packet.kind === "stream" &&
           (connections.get(packet.owner.key) !== packet.owner ||
@@ -395,13 +474,13 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
               (packet.owner.controller.peer_receive_closed ||
                 packet.owner.termination?.reset?.discard_writes)))) ||
         (packet.kind === "refusal" && connections.has(packet.key));
-      if (!stale && rx_buffers.length === 0) break;
-      pending_packets.shift();
+      if (!stale && rx_head >= rx_buffers.length) break;
+      shift_pending_packet();
       if (packet.kind !== "termination") queued_packets--;
       if (packet.kind === "refusal") queued_refusals--;
       if (stale) continue;
 
-      const chain = rx_buffers.shift()!;
+      const chain = shift_rx_chain();
       const [desc, next_desc] = chain;
       assert(desc && desc.writable, "vsock rx buffer must be writable");
       assert(!next_desc, "vsock rx buffer should be a single descriptor");
@@ -419,15 +498,15 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     }
   }
 
-  function make_packet(
+  function write_packet_into(
+    target: Uint8Array,
     endpoint: VsockEndpoint,
     op: number,
-    flags = 0,
-    payload: Uint8Array = new Uint8Array(),
-    fwd_cnt = 0,
+    flags: number,
+    payload: Uint8Array,
+    fwd_cnt: number,
   ) {
-    const packet = new Uint8Array(VsockHeader.size + payload.byteLength);
-    const hdr = new VsockHeader(packet);
+    const hdr = new VsockHeader(target);
     hdr.src_cid = HOST_CID;
     hdr.dst_cid = endpoint.peer_cid;
     hdr.src_port = endpoint.local_port;
@@ -438,7 +517,18 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     hdr.flags = flags;
     hdr.buf_alloc = DEFAULT_VSOCK_BUF_ALLOC;
     hdr.fwd_cnt = fwd_cnt;
-    packet.set(payload, VsockHeader.size);
+    if (payload.byteLength > 0) target.set(payload, VsockHeader.size);
+  }
+
+  function make_packet(
+    endpoint: VsockEndpoint,
+    op: number,
+    flags = 0,
+    payload: Uint8Array = new Uint8Array(),
+    fwd_cnt = 0,
+  ) {
+    const packet = new Uint8Array(VsockHeader.size + payload.byteLength);
+    write_packet_into(packet, endpoint, op, flags, payload, fwd_cnt);
     return packet;
   }
 
@@ -451,6 +541,17 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
   ) {
     const limit = op === VsockOp.RW ? MAX_PENDING_DATA_PACKETS : MAX_PENDING_PACKETS;
     if (queued_packets >= limit) return false;
+    const totalLen = VsockHeader.size + payload.byteLength;
+    if (pending_head >= pending_packets.length && rx_head < rx_buffers.length) {
+      const head = peek_rx_chain()!;
+      const [desc, next_desc] = head;
+      if (desc && desc.writable && !next_desc && desc.array.byteLength >= totalLen) {
+        shift_rx_chain();
+        write_packet_into(desc.array, owner, op, flags, payload, fwd_cnt);
+        head.release(totalLen);
+        return true;
+      }
+    }
     pending_packets.push({
       kind: "stream",
       bytes: make_packet(owner, op, flags, payload, fwd_cnt),
@@ -530,26 +631,30 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
   }
 
   function create_state(endpoint: VsockEndpoint, listener?: VsockListenerState) {
-    const connection = create_vsock_connection({
-      send(op, flags, payload, fwd_cnt) {
-        if (closed || state.closing || connections.get(state.key) !== state) return false;
-        return send_packet(state, op, flags, payload, fwd_cnt);
+    const connection = create_vsock_connection(
+      {
+        send(op, flags, payload, fwd_cnt) {
+          if (closed || state.closing || connections.get(state.key) !== state) return false;
+          return send_packet(state, op, flags, payload, fwd_cnt);
+        },
+        maxPayload: current_max_payload,
+        close() {
+          if (connections.get(state.key) !== state) return;
+          // Reserve the tuple until peer shutdown. Otherwise late traffic could
+          // reach another connection after the port is recycled.
+          terminate(state);
+        },
+        reset() {
+          if (connections.get(state.key) !== state) return;
+          terminate(state, {
+            error: new Error("host reset vsock connection"),
+            preserve_pending: false,
+            discard_writes: true,
+          });
+        },
       },
-      close() {
-        if (connections.get(state.key) !== state) return;
-        // Reserve the tuple until peer shutdown. Otherwise late traffic could
-        // reach another connection after the port is recycled.
-        terminate(state);
-      },
-      reset() {
-        if (connections.get(state.key) !== state) return;
-        terminate(state, {
-          error: new Error("host reset vsock connection"),
-          preserve_pending: false,
-          discard_writes: true,
-        });
-      },
-    });
+      endpoint,
+    );
     const state: VsockConnectionState = {
       ...endpoint,
       key: endpoint_key(endpoint),
@@ -709,7 +814,9 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
 
   function reset_device() {
     rx_buffers.length = 0;
+    rx_head = 0;
     pending_packets.length = 0;
+    pending_head = 0;
     queued_packets = 0;
     queued_refusals = 0;
     for (const state of connections.values()) {
