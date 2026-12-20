@@ -327,7 +327,13 @@ function compile_direct_entry(narrow: boolean, vdso: boolean, tryLeaf0: boolean)
         1,
         0x42,
         1,
-        0x51, // arg0 == CLOCK_MONOTONIC
+        0x51, // arg0 == CLOCK_MONOTONIC (1)
+        0x20,
+        1,
+        0x42,
+        6,
+        0x51, // arg0 == CLOCK_MONOTONIC_COARSE (6)
+        0x72, // ||
         0x71,
         0x20,
         2,
