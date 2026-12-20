@@ -130,6 +130,7 @@ export class GeneratedCodeArena {
       }
       const instStart = nowMs();
       let instance;
+      const publishedModule = module;
       try {
         instance = new WebAssembly.Instance(module, this.#importObject);
       } finally {
@@ -139,6 +140,79 @@ export class GeneratedCodeArena {
           this.#gcNudger?.onRelease();
         }
       }
+      const leaseResult = this.#installInstance(instance, firstSlot, functionCount, byteLength, freeIndex, publishStart);
+      this.#lastPublishedModule = publishedModule;
+      this.#lastPublishedByteLength = byteLength;
+      this.#lastPublishedFunctionCount = functionCount;
+      return leaseResult;
+    } catch (error) {
+      this.#publishFailures++;
+      throw error;
+    }
+  }
+
+  #lastPublishedModule = null;
+  #lastPublishedByteLength = 0;
+  #lastPublishedFunctionCount = 0;
+
+  takeLastPublishedMeta() {
+    const module = this.#lastPublishedModule;
+    if (!module) return null;
+    const meta = {
+      module,
+      byteLength: this.#lastPublishedByteLength,
+      functionCount: this.#lastPublishedFunctionCount,
+    };
+    this.#lastPublishedModule = null;
+    this.#lastPublishedByteLength = 0;
+    this.#lastPublishedFunctionCount = 0;
+    return meta;
+  }
+
+  publishModule(module, functionCount, byteLength) {
+    if (this.#closed || this.#retired) throw new Error("generated code arena is closed");
+    if (!(module instanceof WebAssembly.Module)) throw new TypeError("expected compiled WebAssembly.Module");
+    if (
+      !Number.isSafeInteger(functionCount) ||
+      functionCount <= 0 ||
+      functionCount > this.#maxSlots
+    )
+      throw new RangeError("invalid generated function count");
+    const size = byteLength >>> 0;
+    if (size > this.#maxBytes - this.#bytes)
+      throw new RangeError("generated code byte capacity exceeded");
+    const free = this.#free;
+    let freeIndex = -1;
+    if (free.length > 0) {
+      for (let i = 0; i < free.length; i++) {
+        if (free[i].count >= functionCount) {
+          freeIndex = i;
+          break;
+        }
+      }
+    }
+    const firstSlot = freeIndex < 0 ? this.#nextSlot : free[freeIndex].first;
+    if (functionCount > this.#maxSlots + 1 - firstSlot)
+      throw new RangeError("generated code slot capacity exceeded");
+    const publishStart = nowMs();
+    try {
+      const instStart = nowMs();
+      let instance;
+      try {
+        instance = new WebAssembly.Instance(module, this.#importObject);
+      } finally {
+        this.#totalInstantiateMs += Math.max(0, nowMs() - instStart);
+      }
+      return this.#installInstance(instance, firstSlot, functionCount, size, freeIndex, publishStart);
+    } catch (error) {
+      this.#publishFailures++;
+      throw error;
+    }
+  }
+
+  #installInstance(instance, firstSlot, functionCount, byteLength, freeIndex, publishStart) {
+    let lease;
+    {
       const end = firstSlot + functionCount;
       lease = Object.freeze({ firstSlot, functionCount });
       let installed = 0;
@@ -201,9 +275,6 @@ export class GeneratedCodeArena {
       this.#publishCount++;
       this.#totalPublishMs += Math.max(0, nowMs() - publishStart);
       return lease;
-    } catch (error) {
-      this.#publishFailures++;
-      throw error;
     }
   }
 

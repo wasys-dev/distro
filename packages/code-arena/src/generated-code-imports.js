@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 import { GeneratedCodeArena } from "./generated-code-arena.js";
+import {
+  GUEST_PRE_IR_BIND_BYTES,
+  GUEST_PRE_IR_OP_BIND,
+  GUEST_PRE_IR_OP_PEEK,
+  GUEST_PRE_IR_OP_RECORD,
+  GUEST_PRE_IR_RECORD_BYTES,
+} from "./guest-pre-ir-cache.js";
 
 const maxArenaId = 0x7fffffff;
 const maxGeneration = 0xffffffff;
@@ -23,6 +30,8 @@ export function createGeneratedCodeImports({
   maxBytes,
   maxArenas = 1,
   codeCache = null,
+  guestPreIrCache = null,
+  onRecordGuest = null,
   onPublishError = null,
 }) {
   if (!Number.isInteger(maxArenas) || maxArenas <= 0 || maxArenas > maxArenaId)
@@ -62,6 +71,8 @@ export function createGeneratedCodeImports({
         lastGenRaw: undefined,
         lastGenKey: -1,
         lastGenLease: null,
+        lastPublishedGenKey: -1,
+        lastPublishedMeta: null,
       };
       arenas.set(id, record);
       lastArenaId = id;
@@ -93,10 +104,105 @@ export function createGeneratedCodeImports({
     return 1;
   }
 
+  function handleGuestPreIrOp(record, generation, bytes, size, count) {
+    if (!guestPreIrCache) return 0n;
+    if (typeof bytes !== "bigint" || typeof size !== "bigint" || bytes < 0n) return 0n;
+    const buffer = memory.buffer;
+    if (!buffer) return 0n;
+    const capNum = buffer.byteLength;
+    if (buffer !== cachedBuffer || capNum !== cachedCapNum) {
+      cachedBuffer = buffer;
+      cachedCapNum = capNum;
+      cachedCapacityBig = BigInt(capNum);
+    }
+    const capacity = cachedCapacityBig;
+    if (bytes > capacity || size > capacity - bytes) return 0n;
+    const dv = new DataView(buffer, Number(bytes), Number(size));
+
+    if (count === GUEST_PRE_IR_OP_PEEK) {
+      if (size !== BigInt(GUEST_PRE_IR_RECORD_BYTES)) return 0n;
+      const keyHi = dv.getBigUint64(0, true);
+      const keyLo = dv.getBigUint64(8, true);
+      const guestRip = dv.getBigUint64(16, true);
+      const hit = guestPreIrCache.peek(keyHi, keyLo, guestRip);
+      if (!hit) return 0n;
+      dv.setUint32(24, hit.spanLen >>> 0, true);
+      dv.setUint32(28, hit.flags >>> 0, true);
+      dv.setBigUint64(32, hit.codeHashHi, true);
+      dv.setBigUint64(40, hit.codeHashLo, true);
+      return hit.token;
+    }
+
+    if (count === GUEST_PRE_IR_OP_BIND) {
+      if (size !== BigInt(GUEST_PRE_IR_BIND_BYTES)) return 0n;
+      const key = generationKey(generation);
+      if (key === undefined || key <= record.lastGeneration) return 0n;
+      const token = dv.getBigUint64(0, true);
+      const expectedCodeHashLo = dv.getBigUint64(8, true);
+      const entry = guestPreIrCache.takeToken(token, expectedCodeHashLo);
+      if (!entry) return 0n;
+      try {
+        const lease = record.arena.publishModule(
+          entry.module,
+          entry.functionCount,
+          entry.byteLength,
+        );
+        record.generations.set(key, lease);
+        record.lastGeneration = key;
+        record.lastGenRaw = generation;
+        record.lastGenKey = key;
+        record.lastGenLease = lease;
+        return BigInt(lease.firstSlot);
+      } catch (err) {
+        if (hasOnPublishError) {
+          try {
+            onPublishError(err, { generation, size, count });
+          } catch {}
+        }
+        return 0n;
+      }
+    }
+
+    if (count === GUEST_PRE_IR_OP_RECORD) {
+      if (size !== BigInt(GUEST_PRE_IR_RECORD_BYTES)) return 0n;
+      const key = generationKey(generation);
+      if (key === undefined || key !== record.lastPublishedGenKey || !record.lastPublishedMeta) {
+        return 0n;
+      }
+      const meta = record.lastPublishedMeta;
+      record.lastPublishedGenKey = -1;
+      record.lastPublishedMeta = null;
+      const entry = {
+        keyHi: dv.getBigUint64(0, true),
+        keyLo: dv.getBigUint64(8, true),
+        guestRip: dv.getBigUint64(16, true),
+        spanLen: dv.getUint32(24, true),
+        flags: dv.getUint32(28, true),
+        codeHashHi: dv.getBigUint64(32, true),
+        codeHashLo: dv.getBigUint64(40, true),
+        module: meta.module,
+        byteLength: meta.byteLength,
+        functionCount: meta.functionCount,
+      };
+      if (!guestPreIrCache.record(entry)) return 0n;
+      if (typeof onRecordGuest === "function") {
+        try {
+          onRecordGuest(entry);
+        } catch {}
+      }
+      return 1n;
+    }
+
+    return 0n;
+  }
+
   function publish(id, generation, bytes, size, count) {
     if (retired) return 0n;
     const record = getArenaFast(id);
     if (!record) return 0n;
+    if (count < 0) {
+      return handleGuestPreIrOp(record, generation, bytes, size, count);
+    }
     const key = generationKey(generation);
     if (key === undefined || key <= record.lastGeneration) return 0n;
     if (!Number.isInteger(count) || count <= 0 || count > maxArenaId) return 0n;
@@ -118,6 +224,10 @@ export function createGeneratedCodeImports({
     try {
       const view = new Uint8Array(buffer, Number(bytes), Number(size));
       const lease = record.arena.publish(view, count);
+      if (guestPreIrCache && typeof record.arena.takeLastPublishedMeta === "function") {
+        record.lastPublishedGenKey = key;
+        record.lastPublishedMeta = record.arena.takeLastPublishedMeta();
+      }
       record.generations.set(key, lease);
       record.lastGeneration = key;
       record.lastGenRaw = generation;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { GuestPreIrCache } from "./guest-pre-ir-cache.js";
 function invalidatePackedDeltaRows(packed) {
   if (packed) {
     packed.deltaRowsCache = undefined;
@@ -126,18 +127,21 @@ function sendHydrationReply(host, message, dbName, payload) {
   const modules = message.supportsCompiledModules === true
     ? host.__fexCodeCacheHostCompiledModules?.get(dbName)
     : null;
+  const guestPreIr = host.__fexGuestPreIrCache?.get(dbName);
+  const guestPreIrEntries = guestPreIr?.size ? guestPreIr.exportEntries() : null;
+  const enriched = guestPreIrEntries ? { ...payload, guestPreIrEntries } : payload;
   if (modules?.size) {
     const compiledModules = modules.__cachedEntries ??= Array.from(modules.entries());
     const stats = host.__fexCodeCacheHostHydrateStats;
     try {
-      message.port.postMessage({ ...payload, compiledModules });
+      message.port.postMessage({ ...enriched, compiledModules });
       if (stats) stats.compiledModuleShares = (stats.compiledModuleShares || 0) + 1;
       return;
     } catch {
       if (stats) stats.compiledModuleFallbacks = (stats.compiledModuleFallbacks || 0) + 1;
     }
   }
-  message.port.postMessage(payload);
+  message.port.postMessage(enriched);
 }
 
 export function handleCodeCacheHostMessage(message, context = {}) {
@@ -162,6 +166,7 @@ export function handleCodeCacheHostMessage(message, context = {}) {
                 modules.__hits?.clear();
                 modules.clear();
                 host.__fexCodeCacheHostCompiledModules.delete(dbName);
+                host.__fexGuestPreIrCache?.delete(dbName);
             } else if (modules && Array.isArray(batch.ops)) {
                 for (const op of batch.ops) {
                     if (op?.op === "delete" && modules.delete(op.hash)) {
@@ -728,7 +733,8 @@ export function handleCodeCacheHostMessage(message, context = {}) {
             if (typeof indexedDB?.open !== "function") {
                 const mirrorEntry = host.__fexCodeCacheHostMirror?.get(dbName);
                 const hasCompiledMods = (host.__fexCodeCacheHostCompiledModules?.get(dbName)?.size ?? 0) > 0;
-                if (mirrorEntry?.rows?.size || hasCompiledMods) {
+                const hasGuestPreIr = (host.__fexGuestPreIrCache?.get(dbName)?.size ?? 0) > 0;
+                if (mirrorEntry?.rows?.size || hasCompiledMods || hasGuestPreIr) {
                     const rows = mirrorEntry?.rows?.size ? Array.from(mirrorEntry.rows.values()) : [];
                     try {
                         sendHydrationReply(host, message, dbName, { rows });
@@ -1199,6 +1205,25 @@ export function handleCodeCacheHostMessage(message, context = {}) {
         }
         else {
             recordMod(message.hash, message.module);
+        }
+        break;
+    }
+    case "guest_pre_ir_share": {
+        ensureHostCacheCleanup(host);
+        const dbName = typeof message.dbName === "string" && message.dbName ? message.dbName : "wasys-code-cache";
+        if (!host.__fexGuestPreIrCache) {
+            host.__fexGuestPreIrCache = new Map();
+        }
+        let preIr = host.__fexGuestPreIrCache.get(dbName);
+        if (!preIr) {
+            preIr = new GuestPreIrCache();
+            host.__fexGuestPreIrCache.set(dbName, preIr);
+        }
+        if (Array.isArray(message.entries)) {
+            preIr.hydrateEntries(message.entries);
+        }
+        else if (message.entry) {
+            preIr.record(message.entry);
         }
         break;
     }

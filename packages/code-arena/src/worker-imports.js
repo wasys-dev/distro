@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { createGeneratedCodeImports } from "./generated-code-imports.js";
+import { GuestPreIrCache } from "./guest-pre-ir-cache.js";
 import { createPersistentCodeCache } from "./persistent-code-cache.js";
 
 const DEFAULT_NAMESPACE = "wasm_code_arena";
@@ -58,6 +59,9 @@ function createCacheHost(options, emit) {
   const pendingHydrations = new Set();
   let closing = false;
   const compiledHashes = new Set();
+  const guestPreIrCache = new GuestPreIrCache();
+  let guestPreIrShareQueue = [];
+  let guestPreIrShareTimer;
   let moduleShareQueue = [];
   let moduleShareTimer;
   let publishCount = 0;
@@ -65,6 +69,30 @@ function createCacheHost(options, emit) {
   let rehydratedOnce = false;
   let syncHydrate = null;
   let syncHydrateDrained = false;
+
+  const flushGuestPreIrEntries = () => {
+    if (guestPreIrShareTimer !== undefined) {
+      clearTimeout(guestPreIrShareTimer);
+      guestPreIrShareTimer = undefined;
+    }
+    if (guestPreIrShareQueue.length === 0) return;
+    const entries = guestPreIrShareQueue;
+    guestPreIrShareQueue = [];
+    try {
+      emit({ type: "guest_pre_ir_share", dbName: options.dbName, entries });
+    } catch {}
+  };
+
+  const recordGuestPreIrEntry = (entry) => {
+    try {
+      guestPreIrShareQueue.push(entry);
+      if (guestPreIrShareQueue.length >= 32) flushGuestPreIrEntries();
+      else if (guestPreIrShareTimer === undefined && typeof setTimeout === "function") {
+        guestPreIrShareTimer = setTimeout(flushGuestPreIrEntries, 32);
+        guestPreIrShareTimer?.unref?.();
+      }
+    } catch {}
+  };
 
   const flushCompiledModules = () => {
     if (moduleShareTimer !== undefined) {
@@ -168,6 +196,9 @@ function createCacheHost(options, emit) {
               Number.isFinite(info?.hydratedEntries) ? info.hydratedEntries : 0,
               30000,
             );
+            if (Array.isArray(data?.guestPreIrEntries)) {
+              guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+            }
             if (data?.sharedBuffer || data?.compiledModules) return data;
             return Array.isArray(data?.rows) ? data.rows : null;
           }
@@ -246,6 +277,9 @@ function createCacheHost(options, emit) {
       }
       const data = received?.message;
       if (!data) return;
+      if (Array.isArray(data.guestPreIrEntries)) {
+        guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+      }
       const deltaRows = Array.isArray(data.deltaRows)
         ? data.deltaRows
         : Array.isArray(data.rows)
@@ -268,6 +302,10 @@ function createCacheHost(options, emit) {
     get cache() {
       return cache;
     },
+    get guestPreIrCache() {
+      return guestPreIrCache;
+    },
+    onRecordGuest: recordGuestPreIrEntry,
     publish(operation) {
       if (!syncHydrateDrained) drainSyncHydrate();
       const started = now();
@@ -283,7 +321,9 @@ function createCacheHost(options, emit) {
       closing = true;
       for (const cancel of pendingHydrations) cancel();
       flushCompiledModules();
+      flushGuestPreIrEntries();
       compiledHashes.clear();
+      guestPreIrCache.clear();
       const current = cache;
       cache = null;
       if (current) {
@@ -337,6 +377,8 @@ export function createWorkerImportProvider(options = {}, emit = ignoreMessage) {
             maxBytes: options?.maxBytes ?? 192 * 1024 * 1024,
             maxArenas: options?.maxArenas ?? 4,
             codeCache: cacheHost.cache,
+            guestPreIrCache: cacheHost.guestPreIrCache,
+            onRecordGuest: cacheHost.onRecordGuest,
           });
         }
         return generated.imports.wasm_code_arena;
