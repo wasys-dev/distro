@@ -60,6 +60,7 @@ function createCacheHost(options, emit) {
   let closing = false;
   const compiledHashes = new Set();
   const guestPreIrCache = new GuestPreIrCache();
+  let knownGuestPreIrGen = 0;
   let guestPreIrShareQueue = [];
   let guestPreIrShareTimer;
   let moduleShareQueue = [];
@@ -161,6 +162,7 @@ function createCacheHost(options, emit) {
             supportsCompiledModules: true,
             rehydrate,
             knownCount,
+            guestPreIrKnownGen: knownGuestPreIrGen,
             port: channel.port2,
           },
           [channel.port2],
@@ -198,6 +200,9 @@ function createCacheHost(options, emit) {
             );
             if (Array.isArray(data?.guestPreIrEntries)) {
               guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+            }
+            if (Number.isInteger(data?.guestPreIrGen)) {
+              knownGuestPreIrGen = Math.max(knownGuestPreIrGen, data.guestPreIrGen);
             }
             if (data?.sharedBuffer || data?.compiledModules) return data;
             return Array.isArray(data?.rows) ? data.rows : null;
@@ -253,6 +258,9 @@ function createCacheHost(options, emit) {
         if (Array.isArray(data.guestPreIrEntries)) {
           guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
         }
+        if (Number.isInteger(data.guestPreIrGen)) {
+          knownGuestPreIrGen = Math.max(knownGuestPreIrGen, data.guestPreIrGen);
+        }
         cache.hydrateIncremental({
           sharedBuffer: hasPacked ? null : (data.sharedBuffer ?? null),
           count: hasPacked ? undefined : data.count,
@@ -282,6 +290,9 @@ function createCacheHost(options, emit) {
       if (!data) return;
       if (Array.isArray(data.guestPreIrEntries)) {
         guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+      }
+      if (Number.isInteger(data.guestPreIrGen)) {
+        knownGuestPreIrGen = Math.max(knownGuestPreIrGen, data.guestPreIrGen);
       }
       const deltaRows = Array.isArray(data.deltaRows)
         ? data.deltaRows
@@ -322,6 +333,7 @@ function createCacheHost(options, emit) {
           supportsCompiledModules: true,
           rehydrate: true,
           knownCount: 0,
+          guestPreIrKnownGen: knownGuestPreIrGen,
           port: channel.port2,
         },
         [channel.port2],

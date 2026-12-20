@@ -148,4 +148,43 @@ test("GuestPreIrCache enforces LRU eviction and cross-Worker hydration via code-
     { host },
   );
   assert.equal(reply?.guestPreIrEntries?.length, 2);
+  assert.equal(reply?.guestPreIrGen, 1);
+
+  // Same guestPreIrKnownGen skips re-exporting guestPreIrEntries.
+  let replySame = null;
+  handleCodeCacheHostMessage(
+    {
+      type: "code_cache_hydrate_req",
+      dbName: "test-pre-ir",
+      supportsCompiledModules: true,
+      guestPreIrKnownGen: 1,
+      port: { postMessage(m) { replySame = m; }, close() {} },
+    },
+    { host },
+  );
+  assert.equal(replySame?.guestPreIrGen, 1);
+  assert.equal(replySame?.guestPreIrEntries, undefined);
+
+  // Sharing a new entry increments guestPreIrGen and triggers re-delivery.
+  handleCodeCacheHostMessage(
+    {
+      type: "guest_pre_ir_share",
+      dbName: "test-pre-ir",
+      entry: { ...base, guestRip: 0x4000n },
+    },
+    { host },
+  );
+  let replyUpdated = null;
+  handleCodeCacheHostMessage(
+    {
+      type: "code_cache_hydrate_req",
+      dbName: "test-pre-ir",
+      supportsCompiledModules: true,
+      guestPreIrKnownGen: 1,
+      port: { postMessage(m) { replyUpdated = m; }, close() {} },
+    },
+    { host },
+  );
+  assert.equal(replyUpdated?.guestPreIrGen, 2);
+  assert.equal(replyUpdated?.guestPreIrEntries?.length, 3);
 });

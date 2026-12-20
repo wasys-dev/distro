@@ -128,8 +128,18 @@ function sendHydrationReply(host, message, dbName, payload) {
     ? host.__fexCodeCacheHostCompiledModules?.get(dbName)
     : null;
   const guestPreIr = host.__fexGuestPreIrCache?.get(dbName);
-  const guestPreIrEntries = guestPreIr?.size ? guestPreIr.exportEntries() : null;
-  const enriched = guestPreIrEntries ? { ...payload, guestPreIrEntries } : payload;
+  const hostPreIrGen = host.__fexGuestPreIrGen?.get(dbName) ?? 0;
+  const knownPreIrGen = Number.isInteger(message.guestPreIrKnownGen) ? message.guestPreIrKnownGen : -1;
+  const guestPreIrEntries =
+    guestPreIr?.size && hostPreIrGen !== knownPreIrGen ? guestPreIr.exportEntries() : null;
+  const enriched =
+    guestPreIrEntries || hostPreIrGen > 0
+      ? {
+          ...payload,
+          ...(guestPreIrEntries ? { guestPreIrEntries } : {}),
+          guestPreIrGen: hostPreIrGen,
+        }
+      : payload;
   if (modules?.size) {
     const compiledModules = modules.__cachedEntries ??= Array.from(modules.entries());
     const stats = host.__fexCodeCacheHostHydrateStats;
@@ -167,6 +177,7 @@ export function handleCodeCacheHostMessage(message, context = {}) {
                 modules.clear();
                 host.__fexCodeCacheHostCompiledModules.delete(dbName);
                 host.__fexGuestPreIrCache?.delete(dbName);
+                host.__fexGuestPreIrGen?.delete(dbName);
             } else if (modules && Array.isArray(batch.ops)) {
                 for (const op of batch.ops) {
                     if (op?.op === "delete" && modules.delete(op.hash)) {
@@ -1214,16 +1225,23 @@ export function handleCodeCacheHostMessage(message, context = {}) {
         if (!host.__fexGuestPreIrCache) {
             host.__fexGuestPreIrCache = new Map();
         }
+        if (!host.__fexGuestPreIrGen) {
+            host.__fexGuestPreIrGen = new Map();
+        }
         let preIr = host.__fexGuestPreIrCache.get(dbName);
         if (!preIr) {
             preIr = new GuestPreIrCache();
             host.__fexGuestPreIrCache.set(dbName, preIr);
         }
+        let changed = 0;
         if (Array.isArray(message.entries)) {
-            preIr.hydrateEntries(message.entries);
+            changed = preIr.hydrateEntries(message.entries);
         }
         else if (message.entry) {
-            preIr.record(message.entry);
+            changed = preIr.record(message.entry) ? 1 : 0;
+        }
+        if (changed > 0) {
+            host.__fexGuestPreIrGen.set(dbName, (host.__fexGuestPreIrGen.get(dbName) ?? 0) + 1);
         }
         break;
     }
