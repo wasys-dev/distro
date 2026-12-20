@@ -128,3 +128,29 @@ test("fork copy skips WIPEONFORK ranges with zero writes and handles partial ove
   assert.ok(new Uint8Array(target.buffer, 0, pageSize).every((b) => b === 0xab));
   assert.ok(new Uint8Array(target.buffer, 3 * pageSize, pageSize).every((b) => b === 0xab));
 });
+
+test("fork copy Wasm SIMD scanner is bit-exact for i32 and i64 shared memories including -0.0", () => {
+  const pages = 4;
+  const length = pages * pageSize;
+  const configs: Array<["i32" | "i64", WebAssembly.Memory]> = [
+    ["i32", new WebAssembly.Memory({ initial: pages, maximum: 256, shared: true })],
+    ["i64", new WebAssembly.Memory({ address: "i64", initial: BigInt(pages), maximum: 256n, shared: true })],
+  ];
+  for (const [address, srcMem] of configs) {
+    const source = new Uint8Array(srcMem.buffer);
+    source[0] = 0x01; // first byte of chunk 0
+    source[pageSize + pageSize - 1] = 0x80; // last byte of chunk 1
+    // IEEE-754 -0.0 (0x8000000000000000 little-endian) in chunk 2
+    source[2 * pageSize + 7] = 0x80;
+    // Chunk 3 stays all zero
+    const before = source.slice();
+    const target = new TrackedTarget(new SharedArrayBuffer(length));
+    copy_fork_memory_to_fresh_target(source, target, undefined, srcMem, address);
+    assert.deepEqual(new Uint8Array(target.buffer), before, `mismatch for ${address}`);
+    assert.deepEqual(target.writes, [
+      [0, pageSize],
+      [pageSize, pageSize],
+      [2 * pageSize, pageSize],
+    ]);
+  }
+});

@@ -2673,7 +2673,8 @@ function start(
     // long-lived parent.
     try {
       inject_copy_fault(copy_fault, "allocate");
-      const source = memory_bytes(user_context.memory, 0);
+      const sourceMemory = user_context.memory;
+      const source = memory_bytes(sourceMemory, 0);
       if (!source) throw new RangeError("invalid source memory");
       const { maximum_pages, address, fork_wipe_ranges } = user_context;
       skippedWipeRanges = fork_wipe_ranges;
@@ -2682,7 +2683,14 @@ function start(
       const copied = profile ? profile.measure("allocate_ns", allocate) : allocate();
       const destination = memory_bytes(copied.memory, 0, source.byteLength);
       if (!destination) throw new RangeError("invalid destination memory");
-      const copy = () => copy_fork_memory_to_fresh_target(source, destination, skippedWipeRanges);
+      const copy = () =>
+        copy_fork_memory_to_fresh_target(
+          source,
+          destination,
+          skippedWipeRanges,
+          sourceMemory,
+          address,
+        );
       if (profile) profile.measure("copy_ns", copy);
       else copy();
       const { fork_wipe_ranges: _dropWipeRanges, execSab: _dropExecSab, ...restUserContext } = user_context;
