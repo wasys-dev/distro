@@ -547,6 +547,17 @@ export interface Imports {
     run_on_main(fn: WasmAddress, arg: WasmAddress): void;
   };
   user: {
+    compile_cache_lookup(
+      dev: bigint,
+      ino: bigint,
+      size: bigint,
+      mtime_sec: bigint,
+      mtime_nsec: number,
+      ctime_sec: bigint,
+      ctime_nsec: number,
+      image_offset: bigint,
+      maximum_memory_pages: number,
+    ): number;
     compile_begin(size: number): number;
     compile_write(buf: WasmAddress, offset: number, size: number): number;
     compile_end(maximum_memory_pages: number): number;

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 import { listen_endpoint, post_endpoint } from "./endpoint.ts";
+import {
+  ExecFileCache,
+  formatExecFileCacheKey,
+  resolveExecMemoryMaximum,
+} from "./exec-cache-key.ts";
 import { create_wasm_halt } from "./kernel-halt.ts";
 
 export interface SharedExecModuleEntry {
@@ -23,6 +28,7 @@ const MAX_EXEC_MODULE_BYTES = 256 * 1024 * 1024;
 const EXEC_MODULE_CACHE_MAX = 8;
 const EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const execModuleCache = new Map<string, ExecModuleCacheEntry>();
+const execFileCache = new ExecFileCache<ExecModuleCacheEntry>(256);
 let execModuleCacheBytes = 0;
 
 function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][]): void {
@@ -330,6 +336,7 @@ export interface ExecModuleCachePutMessage {
   type: "exec_module_cache_put";
   key: string;
   entry: SharedExecModuleEntry;
+  fileKey?: string;
 }
 export interface ForwardedInitMessage {
   type: "forwarded_init";
@@ -627,6 +634,7 @@ function user_imports({
   });
   const poll_threads = new WeakMap<WebAssembly.Instance, ReturnType<typeof user_poll_thread>>();
   let pending_module_bytes: Uint8Array<ArrayBuffer> | null = null;
+  let pending_file_key: string | null = null;
   let pending: UserContext | null = null;
   let fork: ForkContinuation | null = null;
   let signal_depth = 0;
@@ -1885,6 +1893,66 @@ function user_imports({
     },
     imports: {
       // program management:
+      compile_cache_lookup(
+        dev,
+        ino,
+        size,
+        mtime_sec,
+        mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+        image_offset,
+        maximum_memory_pages,
+      ) {
+        pending_module_bytes = null;
+        pending = null;
+        pending_file_key = null;
+        const canUseExecCache = !workerImportProviders.some(
+          (p) => typeof p.provider.transformModule === "function",
+        );
+        if (!canUseExecCache) return 0;
+        const fileKey = formatExecFileCacheKey({
+          addressWidth: kernel_address,
+          dev: BigInt(dev),
+          ino: BigInt(ino),
+          size: BigInt(size),
+          mtimeSec: BigInt(mtime_sec),
+          mtimeNsec: mtime_nsec >>> 0,
+          ctimeSec: BigInt(ctime_sec),
+          ctimeNsec: ctime_nsec >>> 0,
+          imageOffset: BigInt(image_offset),
+        });
+        const cached = execFileCache.get(fileKey);
+        if (!cached) {
+          pending_file_key = fileKey;
+          return 0;
+        }
+        const maximum = resolveExecMemoryMaximum(
+          cached.minimum,
+          cached.rawMaximum,
+          maximum_memory_pages,
+        );
+        if (maximum < 0) return maximum; // -ENOMEM
+        let allocated: ReturnType<typeof allocate_shared_memory>;
+        try {
+          allocated = allocate_shared_memory(cached.minimum, maximum, undefined, kernel_address);
+        } catch {
+          return -12; // out of memory
+        }
+        const dynamic = cached.dynamicTemplate
+          ? {
+              ...cloneDynamicTemplate(cached.dynamicTemplate),
+              process_state: create_dynamic_process_state(),
+              active_workers: create_dynamic_active_workers(),
+            }
+          : undefined;
+        pending = {
+          module: cached.module,
+          ...allocated,
+          ...(dynamic ? { dynamic } : {}),
+        };
+        return 1;
+      },
       compile_begin(size) {
         pending_module_bytes = null;
         pending = null;
@@ -1902,7 +1970,9 @@ function user_imports({
       },
       compile_end(maximum_memory_pages) {
         const bytes = pending_module_bytes;
+        const fileKey = pending_file_key;
         pending_module_bytes = null;
+        pending_file_key = null;
         if (!bytes) return -22; // invalid argument
 
         const rlimit_pages = maximum_memory_pages >>> 0;
@@ -1920,6 +1990,19 @@ function user_imports({
         if (cached && cached.byteLength === bytes.byteLength) {
           execModuleCache.delete(cacheKey);
           execModuleCache.set(cacheKey, cached);
+          if (fileKey) {
+            execFileCache.set(fileKey, cached);
+            try {
+              postMessage({
+                type: "exec_module_cache_put",
+                key: cacheKey,
+                entry: cached,
+                fileKey,
+              });
+            } catch {
+              // Cross-worker cache sharing is strictly best-effort.
+            }
+          }
           module = cached.module;
           minimum = cached.minimum;
           maximum = Math.min(cached.rawMaximum, rlimit_pages);
@@ -2032,11 +2115,13 @@ function user_imports({
             };
             execModuleCache.set(cacheKey, cacheEntry);
             execModuleCacheBytes += bytes.byteLength;
+            if (fileKey) execFileCache.set(fileKey, cacheEntry);
             try {
               postMessage({
                 type: "exec_module_cache_put",
                 key: cacheKey,
                 entry: cacheEntry,
+                ...(fileKey ? { fileKey } : {}),
               });
             } catch {
               // Cross-worker cache sharing is strictly best-effort.
@@ -2068,6 +2153,7 @@ function user_imports({
       },
       compile_abort() {
         pending_module_bytes = null;
+        pending_file_key = null;
         pending = null;
       },
       instantiate(fresh_memory) {
@@ -2978,6 +3064,9 @@ listen_endpoint(endpoint, {
       | ExecModuleCachePutMessage;
     if (message.type === "exec_module_cache_put") {
       seedExecModuleCache([[message.key, message.entry]]);
+      if (message.fileKey && message.entry) {
+        execFileCache.set(message.fileKey, message.entry);
+      }
       return;
     }
     if (message.type === "prewarm") {

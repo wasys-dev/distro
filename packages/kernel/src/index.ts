@@ -328,7 +328,11 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
   let hostExecModuleCacheBytes = 0;
   const hostExecModuleCacheSnapshot = (): [string, SharedExecModuleEntry][] | undefined =>
     hostExecModuleCache.size > 0 ? [...hostExecModuleCache.entries()] : undefined;
-  const recordHostExecModule = (key: string, entry: SharedExecModuleEntry): void => {
+  const recordHostExecModule = (
+    key: string,
+    entry: SharedExecModuleEntry,
+    fileKey?: string,
+  ): void => {
     if (!entry || entry.byteLength > HOST_EXEC_MODULE_CACHE_MAX_BYTES) return;
     const existing = hostExecModuleCache.get(key);
     if (existing) {
@@ -349,7 +353,12 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
     }
     hostExecModuleCache.set(key, entry);
     hostExecModuleCacheBytes += entry.byteLength;
-    const msg: ExecModuleCachePutMessage = { type: "exec_module_cache_put", key, entry };
+    const msg: ExecModuleCachePutMessage = {
+      type: "exec_module_cache_put",
+      key,
+      entry,
+      ...(fileKey ? { fileKey } : {}),
+    };
     for (const s of standby) {
       try {
         s.worker.post(msg);
@@ -637,7 +646,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
               }
               break;
             case "exec_module_cache_put":
-              recordHostExecModule(message.key, message.entry);
+              recordHostExecModule(message.key, message.entry, message.fileKey);
               break;
             case "boot_console_write":
               boot_console_write(message.message);
@@ -804,6 +813,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
         },
       },
       user: {
+        compile_cache_lookup: unavailable,
         compile_begin: unavailable,
         compile_write: unavailable,
         compile_end: unavailable,
