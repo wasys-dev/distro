@@ -30,7 +30,7 @@ function buildSimdAnyNonzeroModuleBytes(is64: boolean): Uint8Array<ArrayBuffer> 
   const const64 = is64 ? [0x42, 0xc0, 0x00] : [0x41, 0xc0, 0x00];
   const add = is64 ? 0x7c : 0x6a;
   const memFlags = is64 ? 0x07 : 0x03; // has_max | shared (| memory64)
-  const memMax = is64 ? 16777216 : 65536; // 1 TiB (i64) / 4 GiB (i32)
+  const memMax = is64 ? 262144 : 65536; // V8 memory64 limit: 262144 pages (16 GiB) / i32: 65536 (4 GiB)
   const body = [
     0x01, 0x01, 0x7b, // local v128
     0x02, 0x40, // block
