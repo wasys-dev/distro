@@ -250,6 +250,9 @@ function createCacheHost(options, emit) {
     void requestHostSnapshot(true, Number.isFinite(stats?.hydratedEntries) ? stats.hydratedEntries : 0, 35000)
       .then((data) => {
         if (!data || !cache) return;
+        if (Array.isArray(data.guestPreIrEntries)) {
+          guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+        }
         cache.hydrateIncremental({
           sharedBuffer: hasPacked ? null : (data.sharedBuffer ?? null),
           count: hasPacked ? undefined : data.count,
@@ -297,6 +300,48 @@ function createCacheHost(options, emit) {
     } catch {}
   };
 
+  let guestPreIrRetryDone = false;
+  const syncRefreshGuestPreIr = () => {
+    if (
+      guestPreIrRetryDone ||
+      guestPreIrCache.size > 0 ||
+      !hasWorkerHost ||
+      !nodeReceiveMessageOnPort ||
+      !syncHydrateWaitBuf
+    ) {
+      return;
+    }
+    guestPreIrRetryDone = true;
+    try {
+      const channel = new MessageChannel();
+      emit(
+        {
+          type: "code_cache_hydrate_req",
+          dbName: options.dbName,
+          supportsPacked: typeof SharedArrayBuffer === "function",
+          supportsCompiledModules: true,
+          rehydrate: true,
+          knownCount: 0,
+          port: channel.port2,
+        },
+        [channel.port2],
+      );
+      let received = nodeReceiveMessageOnPort(channel.port1);
+      if (!received && typeof Atomics?.wait === "function") {
+        const deadline = now() + 5;
+        while (!received && !closing && now() < deadline) {
+          Atomics.wait(syncHydrateWaitBuf, 0, 0, 1);
+          received = nodeReceiveMessageOnPort(channel.port1);
+        }
+      }
+      channel.port1.close();
+      const data = received?.message;
+      if (data && Array.isArray(data.guestPreIrEntries)) {
+        guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
+      }
+    } catch {}
+  };
+
   void cache?.ready?.then(() => {}).catch(() => {});
   return {
     get cache() {
@@ -308,6 +353,7 @@ function createCacheHost(options, emit) {
     onRecordGuest: recordGuestPreIrEntry,
     publish(operation) {
       if (!syncHydrateDrained) drainSyncHydrate();
+      if (!guestPreIrRetryDone && guestPreIrCache.size === 0) syncRefreshGuestPreIr();
       const started = now();
       const result = operation();
       totalPublishMs += Math.max(0, now() - started);
