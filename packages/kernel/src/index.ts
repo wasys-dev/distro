@@ -189,6 +189,8 @@ export interface BootMachineOptions {
   onWorkerMessage?(provider: string, message: unknown): void;
   /** Initial ramdisk loaded into memory and passed to the kernel. */
   initcpio?: MaybePromise<ArrayBufferView>;
+  /** Optional guest physical memory cap in MiB (clamped to the kernel's declared limits). */
+  memoryMiB?: number;
 }
 
 /**
@@ -255,16 +257,25 @@ const PAGE_SIZE = 0x10000;
 const KERNEL_MEMORY32_MAXIMUM_PAGES = 0xffff;
 const KERNEL_MEMORY64_MAXIMUM_PAGES = 0x40000;
 
-function kernel_maximum_pages(memory: WasmMemoryType): number {
-  const preferred =
+function kernel_maximum_pages(memory: WasmMemoryType, memoryMiB?: number): number {
+  const defaultPreferred =
     memory.address === "i64" ? KERNEL_MEMORY64_MAXIMUM_PAGES : KERNEL_MEMORY32_MAXIMUM_PAGES;
-  const declared = memory.maximum === undefined ? preferred : Number(memory.maximum);
+  const envMiB =
+    memoryMiB === undefined
+      ? Number((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.WASYS_KERNEL_MEMORY_MIB || 0)
+      : 0;
+  const requestedMiB = memoryMiB ?? (envMiB >= 128 && Number.isFinite(envMiB) ? envMiB : undefined);
+  const preferred =
+    requestedMiB !== undefined && Number.isFinite(requestedMiB) && requestedMiB > 0
+      ? Math.min(defaultPreferred, Math.max(1, Math.floor((requestedMiB * 1024 * 1024) / PAGE_SIZE)))
+      : defaultPreferred;
+  const declared = memory.maximum === undefined ? defaultPreferred : Number(memory.maximum);
   assert(Number.isSafeInteger(declared), "Kernel memory maximum is outside the host range");
   return Math.min(preferred, declared);
 }
 
-function kernel_initial_pages(memory: WasmMemoryType, initcpio_size: number): number {
-  const maximum_pages = kernel_maximum_pages(memory);
+function kernel_initial_pages(memory: WasmMemoryType, initcpio_size: number, memoryMiB?: number): number {
+  const maximum_pages = kernel_maximum_pages(memory, memoryMiB);
   const maximum = BigInt(maximum_pages);
   assert(
     memory.minimum <= maximum && memory.maximum !== undefined && memory.maximum >= maximum,
@@ -310,7 +321,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
   const configured = await configure_machine(options.args ?? [], options.plugins ?? []);
   const { devices, plugins } = configured;
   const workers = new Set<WorkerHandle>();
-  const STANDBY_POOL_SIZE = 2;
+  const STANDBY_POOL_SIZE = 4;
   const HOST_EXEC_MODULE_CACHE_MAX = 8;
   const HOST_EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
   const hostExecModuleCache = new Map<string, SharedExecModuleEntry>();
@@ -352,7 +363,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
     claim(handlers: { on_message(raw: unknown): void; on_error(error: Error): void }): void;
   }
   const standby: StandbyWorker[] = [];
-  let fork_pool_active = false;
+  let fork_pool_active = true;
   let refill_timer: ReturnType<typeof setTimeout> | undefined;
   const next_copy_fault = create_copy_fault_plan();
   let closed = false;
@@ -425,8 +436,8 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
     const initcpio = options.initcpio ? await options.initcpio : undefined;
     const module_pages = Number(memory_type.minimum);
     const initcpio_addr = module_pages * PAGE_SIZE;
-    const pages = kernel_initial_pages(memory_type, initcpio?.byteLength ?? 0);
-    const preferred_maximum_pages = kernel_maximum_pages(memory_type);
+    const pages = kernel_initial_pages(memory_type, initcpio?.byteLength ?? 0, options.memoryMiB);
+    const preferred_maximum_pages = Math.max(pages, kernel_maximum_pages(memory_type, options.memoryMiB));
     const { memory: wasm_memory, maximum_pages } = allocate_shared_memory(
       pages,
       preferred_maximum_pages,
@@ -847,6 +858,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
     instance.exports.boot();
     if (!fork_profile_test) {
       spawn_standby();
+      schedule_refill(STANDBY_POOL_SIZE);
     }
 
     const machine: Machine = {
