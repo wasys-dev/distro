@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ExecFileCache,
+  formatExecFileCacheKey,
+  resolveExecMemoryMaximum,
+} from "../src/exec-cache-key.ts";
+import {
   ActiveUserBindingHolder,
   StandbyPreinstantiatedExec,
   canPreinstantiateImports,
@@ -171,4 +176,58 @@ test("canPreinstantiateImports allows only rebindable namespaces and expected no
     canPreinstantiateImports([{ module: "env", name: "table", kind: "table" }]),
     false,
   );
+});
+
+test("compile_cache_lookup + standbyExecSlot claim stack cleanly and abort disposes claimed pending slot", () => {
+  const fileCache = new ExecFileCache<{ digestKey: string; minimum: number; rawMaximum: number }>(16);
+  const standby = new StandbyPreinstantiatedExec<{
+    holder: ActiveUserBindingHolder<{ ok: boolean }>;
+    retire: () => void;
+  }>();
+  const fileKey = formatExecFileCacheKey({
+    addressWidth: "i64",
+    dev: 1n,
+    ino: 77n,
+    size: 12463535n,
+    mtimeSec: 1700000000n,
+    mtimeNsec: 1,
+    ctimeSec: 1700000000n,
+    ctimeNsec: 1,
+    imageOffset: 0n,
+  });
+  const digestKey = "i64:deadbeef";
+  fileCache.set(fileKey, { digestKey, minimum: 192, rawMaximum: 262144 });
+
+  let retired = 0;
+  const holder = new ActiveUserBindingHolder<{ ok: boolean }>();
+  holder.bind({ ok: true });
+  standby.store({
+    key: digestKey,
+    minimumPages: 192,
+    maximumPages: 262144,
+    hasStartSection: false,
+    value: { holder, retire: () => { retired++; } },
+    dispose: () => {
+      holder.unbind();
+      retired++;
+    },
+  });
+
+  // Simulate compile_cache_lookup hitting fileCache -> claiming standby slot
+  const record = fileCache.get(fileKey);
+  assert.ok(record);
+  const max = resolveExecMemoryMaximum(record.minimum, record.rawMaximum, 262144);
+  assert.equal(max, 262144);
+  const claimed = standby.claim(record.digestKey, max);
+  assert.ok(claimed);
+  assert.equal(standby.hasSlot, false);
+  assert.equal(retired, 0);
+
+  // Simulate compile_abort() cleaning up the already-claimed pending slot
+  const pending = { preinstantiated: claimed.value };
+  standby.clear();
+  pending.preinstantiated.holder.unbind();
+  pending.preinstantiated.retire();
+  assert.equal(retired, 1);
+  assert.equal(holder.get(), null);
 });

@@ -45,7 +45,7 @@ interface PreinstantiatedExecSlot {
 }
 
 const execModuleCache = new Map<string, ExecModuleCacheEntry>();
-const execFileCache = new ExecFileCache<ExecModuleCacheEntry>(256);
+const execFileCache = new ExecFileCache<{ digestKey: string; entry: ExecModuleCacheEntry }>(256);
 const standbyExecSlot = new StandbyPreinstantiatedExec<PreinstantiatedExecSlot>();
 let execModuleCacheBytes = 0;
 
@@ -1949,6 +1949,11 @@ function user_imports({
         maximum_memory_pages,
       ) {
         pending_module_bytes = null;
+        const stalePreinst = pending?.preinstantiated as PreinstantiatedExecSlot | undefined;
+        if (stalePreinst) {
+          stalePreinst.holder.unbind();
+          stalePreinst.retire?.();
+        }
         pending = null;
         pending_file_key = null;
         const canUseExecCache = !workerImportProviders.some(
@@ -1966,22 +1971,33 @@ function user_imports({
           ctimeNsec: ctime_nsec >>> 0,
           imageOffset: BigInt(image_offset),
         });
-        const cached = execFileCache.get(fileKey);
-        if (!cached) {
+        const cachedRecord = execFileCache.get(fileKey);
+        if (!cachedRecord) {
           pending_file_key = fileKey;
           return 0;
         }
+        const { digestKey, entry: cached } = cachedRecord;
         const maximum = resolveExecMemoryMaximum(
           cached.minimum,
           cached.rawMaximum,
           maximum_memory_pages,
         );
         if (maximum < 0) return maximum; // -ENOMEM
+        const claimed = standbyExecSlot.claim(digestKey, maximum);
+        const claimedPreinst = claimed?.value;
         let allocated: ReturnType<typeof allocate_shared_memory>;
-        try {
-          allocated = allocate_shared_memory(cached.minimum, maximum, undefined, kernel_address);
-        } catch {
-          return -12; // out of memory
+        if (claimedPreinst) {
+          allocated = {
+            memory: claimedPreinst.memory,
+            maximum_pages: claimedPreinst.maximumPages,
+            address: kernel_address,
+          };
+        } else {
+          try {
+            allocated = allocate_shared_memory(cached.minimum, maximum, undefined, kernel_address);
+          } catch {
+            return -12; // out of memory
+          }
         }
         const dynamic = cached.dynamicTemplate
           ? {
@@ -1993,12 +2009,18 @@ function user_imports({
         pending = {
           module: cached.module,
           ...allocated,
+          ...(claimedPreinst ? { preinstantiated: claimedPreinst } : {}),
           ...(dynamic ? { dynamic } : {}),
         };
         return 1;
       },
       compile_begin(size) {
         pending_module_bytes = null;
+        const stalePreinst = pending?.preinstantiated as PreinstantiatedExecSlot | undefined;
+        if (stalePreinst) {
+          stalePreinst.holder.unbind();
+          stalePreinst.retire?.();
+        }
         pending = null;
         const requested = size >>> 0;
         if (requested > MAX_EXEC_MODULE_BYTES) return -12; // out of memory
@@ -2036,7 +2058,7 @@ function user_imports({
           execModuleCache.delete(cacheKey);
           execModuleCache.set(cacheKey, cached);
           if (fileKey) {
-            execFileCache.set(fileKey, cached);
+            execFileCache.set(fileKey, { digestKey: cacheKey, entry: cached });
             try {
               postMessage({
                 type: "exec_module_cache_put",
@@ -2163,7 +2185,7 @@ function user_imports({
             };
             execModuleCache.set(cacheKey, cacheEntry);
             execModuleCacheBytes += bytes.byteLength;
-            if (fileKey) execFileCache.set(fileKey, cacheEntry);
+            if (fileKey) execFileCache.set(fileKey, { digestKey: cacheKey, entry: cacheEntry });
             try {
               postMessage({
                 type: "exec_module_cache_put",
@@ -2216,6 +2238,11 @@ function user_imports({
         pending_module_bytes = null;
         pending_file_key = null;
         standbyExecSlot.clear();
+        const abortedPreinst = pending?.preinstantiated as PreinstantiatedExecSlot | undefined;
+        if (abortedPreinst) {
+          abortedPreinst.holder.unbind();
+          abortedPreinst.retire?.();
+        }
         pending = null;
       },
       instantiate(fresh_memory) {
@@ -3269,7 +3296,7 @@ listen_endpoint(endpoint, {
     if (message.type === "exec_module_cache_put") {
       seedExecModuleCache([[message.key, message.entry]]);
       if (message.fileKey && message.entry) {
-        execFileCache.set(message.fileKey, message.entry);
+        execFileCache.set(message.fileKey, { digestKey: message.key, entry: message.entry });
       }
       if (resolved_prewarm_providers) {
         tryPreinstantiateStandbyExec(message.key, message.entry, resolved_prewarm_providers);
