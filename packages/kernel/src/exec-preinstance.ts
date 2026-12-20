@@ -110,3 +110,73 @@ export class StandbyPreinstantiatedExec<T> {
     slot?.dispose?.();
   }
 }
+
+/**
+ * Mutable binding holder allowing a pre-instantiated WebAssembly.Instance's
+ * imported host closures to be rebound safely when claimed by InitMessage.
+ */
+export class ActiveUserBindingHolder<T> {
+  #current: T | null = null;
+
+  bind(target: T): void {
+    this.#current = target;
+  }
+
+  unbind(): void {
+    this.#current = null;
+  }
+
+  get(): T | null {
+    return this.#current;
+  }
+
+  require(): T {
+    const current = this.#current;
+    if (current === null) {
+      throw new Error("preinstantiated exec module invoked without active process binding");
+    }
+    return current;
+  }
+}
+
+const KNOWN_REBINDABLE_IMPORT_NAMESPACES = new Set([
+  "env",
+  "linux",
+  "linux_user_poll",
+  "linux_vfs_seq",
+  "linux_dlopen",
+  "linux_fork",
+  "linux_mmap_init",
+  "linux_signal",
+  "linux_signal_syscall",
+  "linux_signal_cancel",
+]);
+
+/**
+ * Check whether every import of a module is safely rebindable at claim time.
+ * Only env.memory and linux_user_poll.thread_pointer are accepted as non-function imports.
+ */
+export function canPreinstantiateImports(
+  imports: readonly WebAssembly.ModuleImportDescriptor[],
+  extraProviderNamespaces: ReadonlySet<string> = new Set(),
+): boolean {
+  for (const entry of imports) {
+    if (
+      !KNOWN_REBINDABLE_IMPORT_NAMESPACES.has(entry.module) &&
+      !extraProviderNamespaces.has(entry.module)
+    ) {
+      return false;
+    }
+    if (entry.kind === "function") continue;
+    if (entry.kind === "memory" && entry.module === "env" && entry.name === "memory") continue;
+    if (
+      entry.kind === "global" &&
+      entry.module === "linux_user_poll" &&
+      entry.name === "thread_pointer"
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}

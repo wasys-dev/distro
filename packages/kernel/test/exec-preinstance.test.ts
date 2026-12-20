@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ActiveUserBindingHolder,
   StandbyPreinstantiatedExec,
+  canPreinstantiateImports,
   wasmModuleHasStartSection,
 } from "../src/exec-preinstance.ts";
 
@@ -127,4 +129,46 @@ test("standby preinstantiated slot enforces consume-at-most-once, guards, and cl
   holder.clear();
   assert.equal(holder.hasSlot, false);
   assert.equal(disposed, 6);
+});
+
+test("ActiveUserBindingHolder rebinds cleanly and rejects unbound access", () => {
+  const holder = new ActiveUserBindingHolder<{ pid: number; syscall: (n: number) => number }>();
+  assert.equal(holder.get(), null);
+  assert.throws(() => holder.require(), /without active process binding/);
+
+  holder.bind({ pid: 10, syscall: (n) => n + 10 });
+  assert.equal(holder.require().pid, 10);
+  assert.equal(holder.require().syscall(5), 15);
+
+  holder.bind({ pid: 20, syscall: (n) => n + 20 });
+  assert.equal(holder.require().pid, 20);
+  assert.equal(holder.require().syscall(5), 25);
+
+  holder.unbind();
+  assert.equal(holder.get(), null);
+  assert.throws(() => holder.require(), /without active process binding/);
+});
+
+test("canPreinstantiateImports allows only rebindable namespaces and expected non-function imports", () => {
+  const ok: WebAssembly.ModuleImportDescriptor[] = [
+    { module: "env", name: "memory", kind: "memory" },
+    { module: "linux", name: "syscall", kind: "function" },
+    { module: "linux_user_poll", name: "thread_pointer", kind: "global" },
+    { module: "linux_user_poll", name: "checkpoint", kind: "function" },
+    { module: "wasm_code_arena", name: "invoke", kind: "function" },
+  ];
+  assert.equal(canPreinstantiateImports(ok, new Set(["wasm_code_arena"])), true);
+  assert.equal(canPreinstantiateImports(ok), false);
+  assert.equal(
+    canPreinstantiateImports([{ module: "unknown", name: "fn", kind: "function" }]),
+    false,
+  );
+  assert.equal(
+    canPreinstantiateImports([{ module: "linux", name: "extra_global", kind: "global" }]),
+    false,
+  );
+  assert.equal(
+    canPreinstantiateImports([{ module: "env", name: "table", kind: "table" }]),
+    false,
+  );
 });
