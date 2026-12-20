@@ -47,6 +47,7 @@ export function createGeneratedCodeImports({
   let cachedBuffer = null;
   let cachedCapNum = -1;
   let cachedCapacityBig = 0n;
+  let cachedDataView = null;
 
   function getArenaFast(id) {
     if (id === lastArenaId && lastArena !== null) return lastArena;
@@ -114,22 +115,24 @@ export function createGeneratedCodeImports({
       cachedBuffer = buffer;
       cachedCapNum = capNum;
       cachedCapacityBig = BigInt(capNum);
+      cachedDataView = null;
     }
     const capacity = cachedCapacityBig;
     if (bytes > capacity || size > capacity - bytes) return 0n;
-    const dv = new DataView(buffer, Number(bytes), Number(size));
+    const dv = cachedDataView ?? (cachedDataView = new DataView(buffer));
+    const off = Number(bytes);
 
     if (count === GUEST_PRE_IR_OP_PEEK) {
       if (size !== BigInt(GUEST_PRE_IR_RECORD_BYTES)) return 0n;
-      const keyHi = dv.getBigUint64(0, true);
-      const keyLo = dv.getBigUint64(8, true);
-      const guestRip = dv.getBigUint64(16, true);
+      const keyHi = dv.getBigUint64(off, true);
+      const keyLo = dv.getBigUint64(off + 8, true);
+      const guestRip = dv.getBigUint64(off + 16, true);
       const hit = guestPreIrCache.peek(keyHi, keyLo, guestRip);
       if (!hit) return 0n;
-      dv.setUint32(24, hit.spanLen >>> 0, true);
-      dv.setUint32(28, hit.flags >>> 0, true);
-      dv.setBigUint64(32, hit.codeHashHi, true);
-      dv.setBigUint64(40, hit.codeHashLo, true);
+      dv.setUint32(off + 24, hit.spanLen >>> 0, true);
+      dv.setUint32(off + 28, hit.flags >>> 0, true);
+      dv.setBigUint64(off + 32, hit.codeHashHi, true);
+      dv.setBigUint64(off + 40, hit.codeHashLo, true);
       return hit.token;
     }
 
@@ -137,8 +140,8 @@ export function createGeneratedCodeImports({
       if (size !== BigInt(GUEST_PRE_IR_BIND_BYTES)) return 0n;
       const key = generationKey(generation);
       if (key === undefined || key <= record.lastGeneration) return 0n;
-      const token = dv.getBigUint64(0, true);
-      const expectedCodeHashLo = dv.getBigUint64(8, true);
+      const token = dv.getBigUint64(off, true);
+      const expectedCodeHashLo = dv.getBigUint64(off + 8, true);
       const entry = guestPreIrCache.takeToken(token, expectedCodeHashLo);
       if (!entry) return 0n;
       try {
@@ -173,13 +176,13 @@ export function createGeneratedCodeImports({
       record.lastPublishedGenKey = -1;
       record.lastPublishedMeta = null;
       const entry = {
-        keyHi: dv.getBigUint64(0, true),
-        keyLo: dv.getBigUint64(8, true),
-        guestRip: dv.getBigUint64(16, true),
-        spanLen: dv.getUint32(24, true),
-        flags: dv.getUint32(28, true),
-        codeHashHi: dv.getBigUint64(32, true),
-        codeHashLo: dv.getBigUint64(40, true),
+        keyHi: dv.getBigUint64(off, true),
+        keyLo: dv.getBigUint64(off + 8, true),
+        guestRip: dv.getBigUint64(off + 16, true),
+        spanLen: dv.getUint32(off + 24, true),
+        flags: dv.getUint32(off + 28, true),
+        codeHashHi: dv.getBigUint64(off + 32, true),
+        codeHashLo: dv.getBigUint64(off + 40, true),
         module: meta.module,
         byteLength: meta.byteLength,
         functionCount: meta.functionCount,
@@ -217,6 +220,7 @@ export function createGeneratedCodeImports({
       cachedBuffer = buffer;
       cachedCapNum = capNum;
       cachedCapacityBig = BigInt(capNum);
+      cachedDataView = null;
     }
     const capacity = cachedCapacityBig;
     if (bytes > capacity || size > capacity - bytes) return 0n;
@@ -324,6 +328,7 @@ export function createGeneratedCodeImports({
       cachedBuffer = null;
       cachedCapNum = -1;
       cachedCapacityBig = 0n;
+      cachedDataView = null;
       memory = null;
       helpers = null;
       codeCache = null;
