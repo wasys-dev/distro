@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  StandbyPreinstantiatedExec,
+  wasmModuleHasStartSection,
+} from "../src/exec-preinstance.ts";
+
+const minimalModule = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+// Minimal module with type ()->(), function [0], start [0]
+const startSectionModule = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type section
+  0x03, 0x02, 0x01, 0x00, // function section
+  0x08, 0x01, 0x00, // start section (id = 8)
+  0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code section
+]);
+
+test("wasmModuleHasStartSection detects start section and rejects invalid headers conservatively", () => {
+  assert.equal(wasmModuleHasStartSection(minimalModule), false);
+  assert.equal(wasmModuleHasStartSection(startSectionModule), true);
+  assert.equal(wasmModuleHasStartSection(new Uint8Array([0x00, 0x61])), true);
+  assert.equal(wasmModuleHasStartSection(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])), true);
+  assert.equal(
+    wasmModuleHasStartSection(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x05])),
+    true,
+  );
+});
+
+test("standby preinstantiated slot enforces consume-at-most-once, guards, and cleanup", () => {
+  const holder = new StandbyPreinstantiatedExec<string>();
+  let disposed = 0;
+
+  // Rejects start section
+  assert.equal(
+    holder.store({
+      key: "k1",
+      minimumPages: 1,
+      maximumPages: 16,
+      hasStartSection: true,
+      value: "bad-start",
+      dispose: () => { disposed++; },
+    }),
+    false,
+  );
+  assert.equal(holder.hasSlot, false);
+  assert.equal(disposed, 1);
+
+  // Rejects initial memory > 64 MiB
+  assert.equal(
+    holder.store({
+      key: "k2",
+      minimumPages: 1025,
+      maximumPages: 2048,
+      hasStartSection: false,
+      value: "too-big",
+      dispose: () => { disposed++; },
+    }),
+    false,
+  );
+  assert.equal(disposed, 2);
+
+  // Claim-once hit
+  assert.equal(
+    holder.store({
+      key: "fex",
+      minimumPages: 192,
+      maximumPages: 4096,
+      hasStartSection: false,
+      value: "inst-1",
+      dispose: () => { disposed++; },
+    }),
+    true,
+  );
+  assert.equal(holder.hasSlot, true);
+  const claimed = holder.claim("fex", 4096);
+  assert.equal(claimed?.value, "inst-1");
+  assert.equal(holder.hasSlot, false);
+  assert.equal(holder.claim("fex", 4096), null);
+  assert.equal(disposed, 2);
+
+  // Key mismatch clears & disposes
+  holder.store({
+    key: "fex",
+    minimumPages: 192,
+    maximumPages: 4096,
+    hasStartSection: false,
+    value: "inst-2",
+    dispose: () => { disposed++; },
+  });
+  assert.equal(holder.claim("other", 4096), null);
+  assert.equal(holder.hasSlot, false);
+  assert.equal(disposed, 3);
+
+  // rlimit / maximum mismatch clears & disposes
+  holder.store({
+    key: "fex",
+    minimumPages: 192,
+    maximumPages: 4096,
+    hasStartSection: false,
+    value: "inst-3",
+    dispose: () => { disposed++; },
+  });
+  assert.equal(holder.claim("fex", 2048), null);
+  assert.equal(holder.hasSlot, false);
+  assert.equal(disposed, 4);
+
+  // Replacement and explicit clear (abort/stop) dispose cleanly
+  holder.store({
+    key: "fex",
+    minimumPages: 192,
+    maximumPages: 4096,
+    hasStartSection: false,
+    value: "inst-4",
+    dispose: () => { disposed++; },
+  });
+  holder.store({
+    key: "fex",
+    minimumPages: 192,
+    maximumPages: 4096,
+    hasStartSection: false,
+    value: "inst-5",
+    dispose: () => { disposed++; },
+  });
+  assert.equal(disposed, 5);
+  holder.clear();
+  assert.equal(holder.hasSlot, false);
+  assert.equal(disposed, 6);
+});

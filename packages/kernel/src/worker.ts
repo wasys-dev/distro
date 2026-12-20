@@ -6,6 +6,10 @@ import {
   formatExecFileCacheKey,
   resolveExecMemoryMaximum,
 } from "./exec-cache-key.ts";
+import {
+  StandbyPreinstantiatedExec,
+  wasmModuleHasStartSection,
+} from "./exec-preinstance.ts";
 import { create_wasm_halt } from "./kernel-halt.ts";
 
 export interface SharedExecModuleEntry {
@@ -13,6 +17,7 @@ export interface SharedExecModuleEntry {
   module: WebAssembly.Module;
   minimum: number;
   rawMaximum: number;
+  hasStartSection?: boolean;
   dynamicTemplate?: {
     table: ReturnType<typeof read_wasm_main_table>;
     signatures: Map<string, string>;
@@ -29,6 +34,10 @@ const EXEC_MODULE_CACHE_MAX = 8;
 const EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const execModuleCache = new Map<string, ExecModuleCacheEntry>();
 const execFileCache = new ExecFileCache<ExecModuleCacheEntry>(256);
+const standbyExecSlot = new StandbyPreinstantiatedExec<{
+  memory: WebAssembly.Memory;
+  instance: WebAssembly.Instance;
+}>();
 let execModuleCacheBytes = 0;
 
 function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][]): void {
@@ -539,6 +548,7 @@ function retire_worker_import_instances(): void {
 }
 
 function close_worker_import_providers(): void {
+  standbyExecSlot.clear();
   retire_worker_import_instances();
   const providers = active_worker_import_providers;
   active_worker_import_providers = [];
@@ -2116,6 +2126,7 @@ function user_imports({
               module,
               minimum,
               rawMaximum,
+              hasStartSection: wasmModuleHasStartSection(bytes),
               dynamicTemplate,
             };
             execModuleCache.set(cacheKey, cacheEntry);
@@ -2159,6 +2170,7 @@ function user_imports({
       compile_abort() {
         pending_module_bytes = null;
         pending_file_key = null;
+        standbyExecSlot.clear();
         pending = null;
       },
       instantiate(fresh_memory) {
