@@ -134,7 +134,7 @@ test("fork copy Wasm SIMD scanner is bit-exact for i32 and i64 shared memories i
   const length = pages * pageSize;
   const configs: Array<["i32" | "i64", WebAssembly.Memory]> = [
     ["i32", new WebAssembly.Memory({ initial: pages, maximum: 256, shared: true })],
-    ["i64", new WebAssembly.Memory({ address: "i64", initial: BigInt(pages), maximum: 256n, shared: true })],
+    ["i64", new WebAssembly.Memory({ address: "i64", initial: BigInt(pages), maximum: 256n, shared: true } as unknown as WebAssembly.MemoryDescriptor)],
   ];
   for (const [address, srcMem] of configs) {
     const source = new Uint8Array(srcMem.buffer);
