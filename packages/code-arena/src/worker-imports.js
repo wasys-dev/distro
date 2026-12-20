@@ -36,6 +36,23 @@ function now() {
 
 const ignoreMessage = () => {};
 
+function getNodeReceiveMessageOnPort() {
+  try {
+    const getBuiltin = globalThis.process?.getBuiltinModule;
+    if (typeof getBuiltin !== "function") return null;
+    const mod = getBuiltin("node:worker_threads");
+    return typeof mod?.receiveMessageOnPort === "function" ? mod.receiveMessageOnPort : null;
+  } catch {
+    return null;
+  }
+}
+
+const nodeReceiveMessageOnPort = getNodeReceiveMessageOnPort();
+const syncHydrateWaitBuf =
+  nodeReceiveMessageOnPort && typeof SharedArrayBuffer === "function"
+    ? new Int32Array(new SharedArrayBuffer(4))
+    : null;
+
 function createCacheHost(options, emit) {
   const hasWorkerHost = emit !== ignoreMessage && typeof MessageChannel === "function";
   const pendingHydrations = new Set();
@@ -46,6 +63,8 @@ function createCacheHost(options, emit) {
   let publishCount = 0;
   let totalPublishMs = 0;
   let rehydratedOnce = false;
+  let syncHydrate = null;
+  let syncHydrateDrained = false;
 
   const flushCompiledModules = () => {
     if (moduleShareTimer !== undefined) {
@@ -87,6 +106,7 @@ function createCacheHost(options, emit) {
       const channel = new MessageChannel();
       const finish = (data) => {
         if (!pendingHydrations.delete(cancel)) return;
+        if (syncHydrate?.finish === finish) syncHydrate = null;
         clearTimeout(timer);
         channel.port1.onmessage = null;
         channel.port1.onmessageerror = null;
@@ -98,6 +118,9 @@ function createCacheHost(options, emit) {
       const cancel = () => finish(null);
       const timer = setTimeout(cancel, timeoutMs);
       pendingHydrations.add(cancel);
+      if (!rehydrate && !syncHydrateDrained && nodeReceiveMessageOnPort) {
+        syncHydrate = { port: channel.port1, finish };
+      }
       channel.port1.onmessage = ({ data }) => finish(data);
       channel.port1.onmessageerror = cancel;
       channel.port1.addEventListener("close", cancel);
@@ -206,12 +229,45 @@ function createCacheHost(options, emit) {
       .catch(() => {});
   };
 
+  const drainSyncHydrate = () => {
+    if (syncHydrateDrained) return;
+    const pending = syncHydrate;
+    if (!pending || !nodeReceiveMessageOnPort || !cache || typeof cache.hydrateIncremental !== "function")
+      return;
+    syncHydrateDrained = true;
+    try {
+      let received = nodeReceiveMessageOnPort(pending.port);
+      if (!received && syncHydrateWaitBuf && typeof Atomics?.wait === "function") {
+        const deadline = now() + 3;
+        while (!received && !closing && now() < deadline) {
+          Atomics.wait(syncHydrateWaitBuf, 0, 0, 1);
+          received = nodeReceiveMessageOnPort(pending.port);
+        }
+      }
+      const data = received?.message;
+      if (!data) return;
+      pending.finish(data);
+      const deltaRows = Array.isArray(data.deltaRows)
+        ? data.deltaRows
+        : Array.isArray(data.rows)
+          ? data.rows
+          : null;
+      cache.hydrateIncremental({
+        sharedBuffer: data.sharedBuffer ?? null,
+        count: data.count,
+        deltaRows,
+        compiledModules: data.compiledModules ?? null,
+      });
+    } catch {}
+  };
+
   void cache?.ready?.then(() => {}).catch(() => {});
   return {
     get cache() {
       return cache;
     },
     publish(operation) {
+      if (!syncHydrateDrained) drainSyncHydrate();
       const started = now();
       const result = operation();
       totalPublishMs += Math.max(0, now() - started);
