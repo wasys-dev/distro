@@ -136,12 +136,14 @@ function encodeU32(value: number) {
 }
 
 function concatenate(parts: readonly Uint8Array<ArrayBuffer>[]) {
-  const length = parts.reduce((total, part) => total + part.length, 0);
+  let length = 0;
+  for (let i = 0; i < parts.length; i++) length += parts[i]!.length;
   if (!Number.isSafeInteger(length))
     throw new DylinkWorkerModuleError("module size exceeds safe integer range", 0);
   const result = new Uint8Array(length);
   let offset = 0;
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
     result.set(part, offset);
     offset += part.length;
   }

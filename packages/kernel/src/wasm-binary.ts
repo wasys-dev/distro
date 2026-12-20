@@ -582,11 +582,13 @@ function encode_u64(value: bigint): number[] {
 }
 
 function join_bytes(parts: readonly Uint8Array[]) {
-  const length = parts.reduce((total, part) => total + part.length, 0);
+  let length = 0;
+  for (let i = 0; i < parts.length; i++) length += parts[i]!.length;
   if (length > 0xffffffff) throw new WasmParseError("WebAssembly section exceeds u32", 0);
   const result = new Uint8Array(length);
   let offset = 0;
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
     result.set(part, offset);
     offset += part.length;
   }
