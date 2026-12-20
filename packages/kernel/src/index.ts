@@ -321,7 +321,7 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
   const configured = await configure_machine(options.args ?? [], options.plugins ?? []);
   const { devices, plugins } = configured;
   const workers = new Set<WorkerHandle>();
-  const STANDBY_POOL_SIZE = 4;
+  const STANDBY_POOL_SIZE = 8;
   const HOST_EXEC_MODULE_CACHE_MAX = 8;
   const HOST_EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
   const hostExecModuleCache = new Map<string, SharedExecModuleEntry>();
