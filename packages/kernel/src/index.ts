@@ -204,6 +204,12 @@ export interface Machine extends Disposable, AsyncDisposable {
   readonly bootConsole: ReadableStream<Uint8Array>;
   /** Settles when closed, rejecting if the machine failed unexpectedly. */
   readonly closed: Promise<void>;
+  /** The instantiated kernel module's exports (for Profiler / kw_prof inspection). */
+  readonly exports?: WebAssembly.Exports;
+  /** Whether the kernel's physical memory is backed by a SharedArrayBuffer. */
+  readonly sharedMemory?: boolean;
+  /** Address of the host IRQ word when exported by the kernel. */
+  readonly irqAddr?: number;
   /** Idempotently shuts down the workers and owned devices. */
   close(): void;
 }
@@ -875,6 +881,11 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
       memory: wasm_memory,
       bootConsole: boot_console.readable,
       closed: closed_promise.promise,
+      exports: instance.exports,
+      sharedMemory:
+        typeof SharedArrayBuffer !== "undefined" &&
+        wasm_memory.buffer instanceof SharedArrayBuffer,
+      irqAddr: undefined,
       close,
       [Symbol.dispose]: close,
       async [Symbol.asyncDispose]() {
