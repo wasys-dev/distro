@@ -177,6 +177,8 @@ type MaybePromise<T> = T | PromiseLike<T>;
 
 /** The resources and boot configuration of a Linux machine. */
 export interface BootMachineOptions {
+  /** An explicitly loaded kernel. Its bytes supply memory limits omitted by WebAssembly.Module.imports(). */
+  kernelImage?: { bytes: Uint8Array; module: WebAssembly.Module };
   /** Positive uint32 CPU request; the kernel caps it at its configured maximum. */
   cpus: number;
   /** Kernel command-line arguments, appended after `console=hvc0`. */
@@ -221,10 +223,9 @@ export class MachinePanicError extends Error {
   }
 }
 
-async function read_resources() {
-  const { bytes, module: vmlinux } = await platform.load_wasm(
-    new URL("../vmlinux.wasm", import.meta.url),
-  );
+async function read_resources(image?: BootMachineOptions["kernelImage"]) {
+  const { bytes, module: vmlinux } =
+    image ?? (await platform.load_wasm(new URL("../vmlinux.wasm", import.meta.url)));
 
   const memories = read_wasm_memories(bytes);
   assert(
@@ -447,7 +448,10 @@ export async function bootMachine(options: BootMachineOptions): Promise<Machine>
   const close = () => void finish();
 
   try {
-    const { sections, vmlinux, initramfs, memory: memory_type } = await load_resources();
+    // Never use a cached default kernel for a caller's explicitly verified image.
+    const { sections, vmlinux, initramfs, memory: memory_type } = options.kernelImage
+      ? await read_resources(options.kernelImage)
+      : await load_resources();
     const initcpio = options.initcpio ? await options.initcpio : undefined;
     const module_pages = Number(memory_type.minimum);
     const initcpio_addr = module_pages * PAGE_SIZE;
