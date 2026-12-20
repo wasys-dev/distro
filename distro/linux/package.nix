@@ -13,10 +13,10 @@
   # build. Tests of the old bounded/closed policies must opt out explicitly.
   fileMmapStreamCandidate ? true,
   vtimeCandidate ? false,
-  userNamespaceCandidate ? false,
+  userNamespaceCandidate ? (wasmBits == 64),
   elfContainerCandidate ? false,
-  checkpointRestoreCandidate ? false,
-  ninepCandidate ? false,
+  checkpointRestoreCandidate ? (wasmBits == 64),
+  ninepCandidate ? (wasmBits == 64),
   llvm-toolchain-unwrapped,
   src ? import ./fetch-source.nix {
     inherit pkgs;
