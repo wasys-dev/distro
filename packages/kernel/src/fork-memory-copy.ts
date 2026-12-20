@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 const copyChunkSize = 0x10000;
-const copyChunkWords64 = copyChunkSize >>> 3;
+const copyChunkWords32 = copyChunkSize >>> 2;
 
 function containsNonzeroByteSlow(source: Uint8Array, start: number, end: number): boolean {
   for (let index = start; index < end; index++) {
@@ -50,16 +50,26 @@ function normalizeSkipRanges(
 function copySpanIfNonzero(
   source: Uint8Array,
   destination: Uint8Array,
-  u64: BigUint64Array | null,
+  u32: Uint32Array | null,
   offset: number,
   end: number,
 ): void {
   let nonzero = false;
-  if (u64 !== null && end - offset === copyChunkSize) {
-    let word = offset >>> 3;
-    const wordEnd = word + copyChunkWords64;
-    for (; word + 4 <= wordEnd; word += 4) {
-      if ((u64[word]! | u64[word + 1]! | u64[word + 2]! | u64[word + 3]!) !== 0n) {
+  if (u32 !== null && end - offset === copyChunkSize) {
+    let word = offset >>> 2;
+    const wordEnd = word + copyChunkWords32;
+    for (; word + 8 <= wordEnd; word += 8) {
+      if (
+        (u32[word]! |
+          u32[word + 1]! |
+          u32[word + 2]! |
+          u32[word + 3]! |
+          u32[word + 4]! |
+          u32[word + 5]! |
+          u32[word + 6]! |
+          u32[word + 7]!) !==
+        0
+      ) {
         nonzero = true;
         break;
       }
@@ -84,9 +94,9 @@ export function copy_fork_memory_to_fresh_target(
   const length = source.byteLength;
   if (length !== destination.byteLength)
     throw new RangeError("fork memory copy views must have equal lengths");
-  const u64 =
-    (source.byteOffset & 7) === 0
-      ? new BigUint64Array(source.buffer, source.byteOffset, length >>> 3)
+  const u32 =
+    (source.byteOffset & 3) === 0
+      ? new Uint32Array(source.buffer, source.byteOffset, length >>> 2)
       : null;
   const mergedSkips = normalizeSkipRanges(skipRanges, length);
   let skipIdx = 0;
@@ -97,7 +107,7 @@ export function copy_fork_memory_to_fresh_target(
       skipIdx++;
     }
     if (skipIdx >= mergedSkips.length || mergedSkips[skipIdx]!.start >= end) {
-      copySpanIfNonzero(source, destination, u64, offset, end);
+      copySpanIfNonzero(source, destination, u32, offset, end);
       continue;
     }
 
@@ -106,14 +116,14 @@ export function copy_fork_memory_to_fresh_target(
     while (cursor < end && j < mergedSkips.length && mergedSkips[j]!.start < end) {
       const s = mergedSkips[j]!;
       if (s.start > cursor) {
-        copySpanIfNonzero(source, destination, u64, cursor, s.start);
+        copySpanIfNonzero(source, destination, u32, cursor, s.start);
       }
       if (s.end > cursor) cursor = s.end;
       if (cursor >= end) break;
       j++;
     }
     if (cursor < end) {
-      copySpanIfNonzero(source, destination, u64, cursor, end);
+      copySpanIfNonzero(source, destination, u32, cursor, end);
     }
   }
 }
