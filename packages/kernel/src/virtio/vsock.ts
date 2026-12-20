@@ -57,10 +57,14 @@ const MAX_PENDING_DATA_PACKETS = MAX_PENDING_PACKETS - 64;
 const MAX_PENDING_REFUSALS = 16;
 
 function concat_bytes(chunks: Uint8Array[]) {
-  const length = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  let length = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    length += chunks[i]!.byteLength;
+  }
   const bytes = new Uint8Array(length);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
