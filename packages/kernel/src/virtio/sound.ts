@@ -209,20 +209,25 @@ export function soundDevice(options: SoundDeviceOptions = {}): SoundDevice {
     // Eventq is reserved for asynchronous jack/xrun notifications.
   }
 
+  function makeStatus8(statusCode: number): Uint8Array {
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setUint32(0, statusCode, true);
+    return out;
+  }
+  const TX_STATUS_OK = makeStatus8(VirtioSndStatus.S_OK);
+  const TX_STATUS_BAD_MSG = makeStatus8(VirtioSndStatus.S_BAD_MSG);
+  const RX_STATUS_NOT_SUPP = makeStatus8(VirtioSndStatus.S_NOT_SUPP);
+
   function handleTx(queue: Virtqueue) {
     for (const chain of queue) {
       const req = concatReadable(chain);
-      const status = new Uint8Array(8);
-      const sv = new DataView(status.buffer);
       if (req.byteLength < 4) {
-        sv.setUint32(0, VirtioSndStatus.S_BAD_MSG, true);
-        chain.release(writeResponse(chain, status));
+        chain.release(writeResponse(chain, TX_STATUS_BAD_MSG));
         continue;
       }
-      const streamId = new DataView(req.buffer, req.byteOffset, req.byteLength).getUint32(0, true);
+      const streamId = (req[0]! | (req[1]! << 8) | (req[2]! << 16) | (req[3]! << 24)) >>> 0;
       if (streamId !== 0 || !activeFormat) {
-        sv.setUint32(0, VirtioSndStatus.S_BAD_MSG, true);
-        chain.release(writeResponse(chain, status));
+        chain.release(writeResponse(chain, TX_STATUS_BAD_MSG));
         continue;
       }
       const pcm = req.subarray(4);
@@ -230,17 +235,13 @@ export function soundDevice(options: SoundDeviceOptions = {}): SoundDevice {
         writer.writePcm(activeFormat, pcm);
         options.onPcm?.(activeFormat, pcm);
       }
-      sv.setUint32(0, VirtioSndStatus.S_OK, true);
-      sv.setUint32(4, 0, true);
-      chain.release(writeResponse(chain, status));
+      chain.release(writeResponse(chain, TX_STATUS_OK));
     }
   }
 
   function handleRx(queue: Virtqueue) {
     for (const chain of queue) {
-      const status = new Uint8Array(8);
-      new DataView(status.buffer).setUint32(0, VirtioSndStatus.S_NOT_SUPP, true);
-      chain.release(writeResponse(chain, status));
+      chain.release(writeResponse(chain, RX_STATUS_NOT_SUPP));
     }
   }
 
