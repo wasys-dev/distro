@@ -1354,17 +1354,22 @@ export function fileSystemDevice<TNode extends object, THandle, T extends FS<TNo
       if (stopping) return;
       const buffers = [...chain];
       const request = concatenate(buffers, false);
-      const capacity = buffers
-        .filter((buffer) => buffer.writable)
-        .reduce((total, buffer) => total + buffer.array.byteLength, 0);
+      let capacity = 0;
+      let saw_writable = false;
+      let bad_order = false;
+      for (let i = 0; i < buffers.length; i++) {
+        const buffer = buffers[i]!;
+        if (buffer.writable) {
+          capacity += buffer.array.byteLength;
+          saw_writable = true;
+        } else if (saw_writable) {
+          bad_order = true;
+        }
+      }
       let unique = 0n;
       try {
-        let saw_writable = false;
-        for (const buffer of buffers) {
-          if (!buffer.writable && saw_writable) {
-            throw new FSError("EINVAL", "readable descriptor follows response");
-          }
-          saw_writable ||= buffer.writable;
+        if (bad_order) {
+          throw new FSError("EINVAL", "readable descriptor follows response");
         }
         const body = new Reader(request);
         const header = body.struct(FuseInHeader);
