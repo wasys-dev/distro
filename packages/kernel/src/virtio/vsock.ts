@@ -9,6 +9,8 @@ import {
   type VirtqueueChain,
 } from "./core.ts";
 
+const EMPTY_BYTES = new Uint8Array(0);
+
 class VsockConfig extends Struct({ guest_cid: U64LE }) {}
 
 class VsockHeader extends Struct({
@@ -163,7 +165,7 @@ function create_vsock_connection(
 
   function wake_readers_at_eof() {
     while (read_waiters.length > 0) {
-      read_waiters.shift()!(new Uint8Array());
+      read_waiters.shift()!(EMPTY_BYTES);
     }
   }
 
@@ -178,7 +180,7 @@ function create_vsock_connection(
   async function read_chunk(): Promise<Uint8Array> {
     const chunk = read_buffer.shift();
     if (chunk) return chunk;
-    if (closed || peer_shutdown & VsockShutdown.SEND) return new Uint8Array();
+    if (closed || peer_shutdown & VsockShutdown.SEND) return EMPTY_BYTES;
     return new Promise((resolve) => read_waiters.push(resolve));
   }
 
@@ -187,7 +189,7 @@ function create_vsock_connection(
     const consumed = (bytes_read - last_credit_update) >>> 0;
     if (
       consumed >= DEFAULT_VSOCK_BUF_ALLOC / 4 &&
-      ops.send(VsockOp.CREDIT_UPDATE, 0, new Uint8Array(), bytes_read)
+      ops.send(VsockOp.CREDIT_UPDATE, 0, EMPTY_BYTES, bytes_read)
     ) {
       last_credit_update = bytes_read;
     }
@@ -210,7 +212,7 @@ function create_vsock_connection(
       offset += n;
       consume(n);
       if (n < chunk.byteLength) {
-        read_buffer.unshift(chunk.subarray(n).slice());
+        read_buffer.unshift(chunk.subarray(n));
       }
     }
     return out.subarray(0, offset);
@@ -255,7 +257,7 @@ function create_vsock_connection(
 
   async function shutdown_send_serialized() {
     while (!closed && !local_shutdown_send) {
-      if (ops.send(VsockOp.SHUTDOWN, VsockShutdown.SEND, new Uint8Array(), bytes_read)) {
+      if (ops.send(VsockOp.SHUTDOWN, VsockShutdown.SEND, EMPTY_BYTES, bytes_read)) {
         local_shutdown_send = true;
         return;
       }
@@ -526,7 +528,7 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     endpoint: VsockEndpoint,
     op: number,
     flags = 0,
-    payload: Uint8Array = new Uint8Array(),
+    payload: Uint8Array = EMPTY_BYTES,
     fwd_cnt = 0,
   ) {
     const packet = new Uint8Array(VsockHeader.size + payload.byteLength);
@@ -538,7 +540,7 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     owner: VsockConnectionState,
     op: number,
     flags = 0,
-    payload: Uint8Array = new Uint8Array(),
+    payload: Uint8Array = EMPTY_BYTES,
     fwd_cnt = 0,
   ) {
     const limit = op === VsockOp.RW ? MAX_PENDING_DATA_PACKETS : MAX_PENDING_PACKETS;
@@ -590,7 +592,7 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
           state,
           VsockOp.SHUTDOWN,
           VSOCK_FULL_SHUTDOWN,
-          new Uint8Array(),
+          EMPTY_BYTES,
           state.controller.bytes_read,
         );
     state.closing = true;
@@ -738,7 +740,7 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
     switch (header.op) {
       case VsockOp.REQUEST:
         if (state.listener && !state.closing)
-          send_packet(state, VsockOp.RESPONSE, 0, new Uint8Array(), connection.bytes_read);
+          send_packet(state, VsockOp.RESPONSE, 0, EMPTY_BYTES, connection.bytes_read);
         break;
       case VsockOp.RESPONSE:
         state.handshake?.resolve(connection.connection);
@@ -756,7 +758,7 @@ export function vsockDevice({ guestCid = 3n }: { guestCid?: bigint } = {}): Vsoc
         break;
       case VsockOp.CREDIT_REQUEST:
         if (!state.closing)
-          send_packet(state, VsockOp.CREDIT_UPDATE, 0, new Uint8Array(), connection.bytes_read);
+          send_packet(state, VsockOp.CREDIT_UPDATE, 0, EMPTY_BYTES, connection.bytes_read);
         break;
       case VsockOp.SHUTDOWN:
         if (connection.receive_shutdown(header.flags)) {
