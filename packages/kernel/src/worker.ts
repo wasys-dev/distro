@@ -41,6 +41,19 @@ function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][
   }
 }
 
+const forkAdviceExportCache = new WeakMap<WebAssembly.Module, boolean>();
+
+function module_has_fork_advice(module: WebAssembly.Module): boolean {
+  let cached = forkAdviceExportCache.get(module);
+  if (cached === undefined) {
+    cached = WebAssembly.Module.exports(module).some(
+      (entry) => entry.name === "__wasm_fork_memory_advice",
+    );
+    forkAdviceExportCache.set(module, cached);
+  }
+  return cached;
+}
+
 function digestBytes(bytes: Uint8Array): string {
   // Fast 128-bit full-buffer digest (4 independent lanes + byte length) so we
   // never retain multi-megabyte raw Wasm buffers inside every Worker cache.
@@ -2471,6 +2484,7 @@ function start(
   }
 
   let skippedWipeRanges: readonly ForkWipeRange[] | undefined;
+  let early_copy_settled = false;
   if (user_copy_status && !shared_user_prepare) {
     assert(user_context);
     // fork.c permits COPY only for a single-user mm. The caller blocks until
@@ -2497,6 +2511,18 @@ function start(
       settle_user_copy(user_copy_status, USER_COPY_NO_MEMORY);
       stop_worker();
       return;
+    }
+    // Once the private copy is complete, the child never touches parent memory
+    // again. When no fault injection and no __wasm_fork_memory_advice export
+    // require post-instantiation validation, wake the parent immediately so
+    // child vmlinux/user WebAssembly instantiation overlaps parent execution.
+    if (!copy_fault && !module_has_fork_advice(user_context.module)) {
+      if (!settle_user_copy(user_copy_status, USER_COPY_COMPLETE)) {
+        acknowledge_copy_timeout(copy_fault, user_copy_status);
+        stop_worker();
+        return;
+      }
+      early_copy_settled = true;
     }
   }
 
@@ -2841,7 +2867,7 @@ function start(
     stop_worker();
     return;
   }
-  if (user_copy_status && !shared_user_prepare) {
+  if (user_copy_status && !shared_user_prepare && !early_copy_settled) {
     try {
       user.applyForkAdvice(skippedWipeRanges);
     } catch {
@@ -2851,7 +2877,7 @@ function start(
     }
     pause_copy_publication(copy_fault, user_copy_status);
   }
-  if (user_copy_status && !settle_user_copy(user_copy_status, USER_COPY_COMPLETE)) {
+  if (user_copy_status && !early_copy_settled && !settle_user_copy(user_copy_status, USER_COPY_COMPLETE)) {
     acknowledge_copy_timeout(copy_fault, user_copy_status);
     stop_worker();
     return;
