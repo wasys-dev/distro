@@ -1749,11 +1749,16 @@ function user_imports({
     for (const adapter of workerImportAdapters) {
       adapter.onInstantiated?.(created);
     }
-    if (context.dynamic?.worker_snapshot !== undefined) {
+    if (
+      context.dynamic?.worker_snapshot !== undefined &&
+      context.dynamic.vfork_child !== true
+    ) {
       // A shared callback Worker gets a new module instance, table, and loader
       // object. Reconstruct the published graph before the kernel makes its
       // callback runnable; the snapshot is clone-safe and contains no shared
       // data writes, constructors, or relocations to replay.
+      // A callback-vfork child has dynamic loading blocked until execve/_exit,
+      // so skip eager snapshot replay (~26-41 ms) on the vfork critical path.
       dynamic = create_dynamic_process(context.dynamic.worker_snapshot);
       context.dynamic.worker_snapshot = dynamic.copyInitialWorkerReplay();
     }
