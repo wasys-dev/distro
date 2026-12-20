@@ -3153,7 +3153,14 @@ function start(
     entry: SharedExecModuleEntry,
     providers: readonly LoadedWorkerImportProvider[],
   ): void {
-    if (worker_started || standbyExecSlot.hasSlot) return;
+    if (worker_started) return;
+    if (standbyExecSlot.hasSlot) {
+      const currentKey = standbyExecSlot.slotKey;
+      const currentEntry = currentKey ? execModuleCache.get(currentKey) : undefined;
+      // Prefer a strictly larger eligible module (e.g. FEX.wasm over tiny helpers).
+      // Let standbyExecSlot.store() dispose the smaller slot only after the new one succeeds.
+      if (!currentEntry || entry.byteLength <= currentEntry.byteLength) return;
+    }
     if (entry.hasStartSection !== false) return;
     if (!standbyExecSlot.canStore(entry.minimum, false)) return;
     if (providers.some((p) => typeof p.provider.transformModule === "function")) return;

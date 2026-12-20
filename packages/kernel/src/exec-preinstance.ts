@@ -76,6 +76,10 @@ export class StandbyPreinstantiatedExec<T> {
     return this.#slot !== null;
   }
 
+  get slotKey(): string | null {
+    return this.#slot?.key ?? null;
+  }
+
   canStore(minimumPages: number, hasStartSection: boolean): boolean {
     if (hasStartSection) return false;
     if (!Number.isSafeInteger(minimumPages) || minimumPages < 0) return false;

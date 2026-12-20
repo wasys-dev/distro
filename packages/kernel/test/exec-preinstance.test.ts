@@ -231,3 +231,46 @@ test("compile_cache_lookup + standbyExecSlot claim stack cleanly and abort dispo
   assert.equal(retired, 1);
   assert.equal(holder.get(), null);
 });
+
+test("standbyExecSlot exposes slotKey and disposes smaller helper when replaced by larger module", () => {
+  const standby = new StandbyPreinstantiatedExec<string>();
+  assert.equal(standby.slotKey, null);
+
+  let smallDisposed = 0;
+  let largeDisposed = 0;
+  assert.equal(
+    standby.store({
+      key: "i64:helper-707k",
+      minimumPages: 16,
+      maximumPages: 256,
+      hasStartSection: false,
+      value: "helper",
+      dispose: () => {
+        smallDisposed++;
+      },
+    }),
+    true,
+  );
+  assert.equal(standby.slotKey, "i64:helper-707k");
+
+  assert.equal(
+    standby.store({
+      key: "i64:fex-12m",
+      minimumPages: 192,
+      maximumPages: 262144,
+      hasStartSection: false,
+      value: "fex",
+      dispose: () => {
+        largeDisposed++;
+      },
+    }),
+    true,
+  );
+  assert.equal(smallDisposed, 1);
+  assert.equal(largeDisposed, 0);
+  assert.equal(standby.slotKey, "i64:fex-12m");
+
+  const claimed = standby.claim("i64:fex-12m", 262144);
+  assert.equal(claimed?.value, "fex");
+  assert.equal(standby.slotKey, null);
+});

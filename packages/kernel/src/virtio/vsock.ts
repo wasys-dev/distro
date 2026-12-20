@@ -43,7 +43,7 @@ const VsockShutdown = {
 const VSOCK_FULL_SHUTDOWN = VsockShutdown.RCV | VsockShutdown.SEND;
 
 const HOST_CID = 2n;
-const DEFAULT_VSOCK_BUF_ALLOC = 256 * 1024;
+const DEFAULT_VSOCK_BUF_ALLOC = 1024 * 1024;
 const MAX_VSOCK_PAYLOAD = 2048;
 const MAX_GUEST_PAYLOAD = 64 * 1024;
 const MAX_LISTENERS = 64;
