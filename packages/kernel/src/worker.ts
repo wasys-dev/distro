@@ -681,7 +681,10 @@ function user_imports({
     }
     if (!bytes) return false;
 
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(0, value, true);
+    bytes[0] = value & 0xff;
+    bytes[1] = (value >>> 8) & 0xff;
+    bytes[2] = (value >>> 16) & 0xff;
+    bytes[3] = (value >>> 24) & 0xff;
     return true;
   }
 
