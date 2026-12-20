@@ -7,6 +7,13 @@ const bootRuntime = (initramfsPath) =>
     bootMachine,
     consoleDevice,
     entropyDevice,
+    // Emit phase labels only; never copy guest output into browser logs.
+    onProgress(message) {
+      if (["loading initramfs", "boot requested", "boot returned", "user result received",
+           "shutdown requested", "shutdown completed"].includes(message)) {
+        console.log("[runtime phase]", initramfsPath, message);
+      }
+    },
     async loadInitramfs() {
       const response = await fetch(initramfsPath);
       if (!response.ok) throw new Error(`runtime initramfs load failed: ${response.status}`);

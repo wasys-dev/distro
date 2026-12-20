@@ -78,6 +78,13 @@ static void test_partial_io(int restart)
 	int descriptors[2];
 	if (pipe(descriptors)) test_perror("partial I/O pipe");
 	int capacity = fcntl(descriptors[1], F_GETPIPE_SZ);
+	/* Keep the fixture bounded even when privileged 64 KiB-page kernels
+	 * create an 8 MiB pipe by default. Test the actual resized capacity. */
+	if (capacity > 1024 * 1024) {
+		if (fcntl(descriptors[1], F_SETPIPE_SZ, 65536) < 0)
+			test_perror("bound partial I/O pipe");
+		capacity = fcntl(descriptors[1], F_GETPIPE_SZ);
+	}
 	if (capacity < 4096 || capacity > 1024 * 1024)
 		test_fail("pipe capacity is outside the bounded fixture range");
 	size_t length = (size_t)capacity * 2;
