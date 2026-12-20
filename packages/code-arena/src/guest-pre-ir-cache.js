@@ -19,7 +19,9 @@ export function formatGuestPreIrKey(keyHi, keyLo, guestRip) {
  */
 export class GuestPreIrCache {
   #maxEntries;
-  #entries = new Map();
+  #index = new Map();
+  #lru = new Set();
+  #lastLru = null;
   #pendingTokens = new Map();
   #nextToken = 1n;
 
@@ -28,21 +30,45 @@ export class GuestPreIrCache {
   }
 
   get size() {
-    return this.#entries.size;
+    return this.#lru.size;
+  }
+
+  #lookup(keyHi, keyLo, guestRip) {
+    const loMap = this.#index.get(keyHi);
+    if (!loMap) return null;
+    const ripMap = loMap.get(keyLo);
+    if (!ripMap) return null;
+    return ripMap.get(guestRip) ?? null;
+  }
+
+  #removeFromIndex(entry) {
+    const loMap = this.#index.get(entry.keyHi);
+    if (!loMap) return;
+    const ripMap = loMap.get(entry.keyLo);
+    if (!ripMap) return;
+    ripMap.delete(entry.guestRip);
+    if (ripMap.size === 0) {
+      loMap.delete(entry.keyLo);
+      if (loMap.size === 0) this.#index.delete(entry.keyHi);
+    }
   }
 
   record(entry) {
     if (!entry || !(entry.module instanceof WebAssembly.Module)) return false;
     const spanLen = entry.spanLen >>> 0;
     if (spanLen < 1 || spanLen > GUEST_PRE_IR_MAX_SPAN_LEN) return false;
-    const key = formatGuestPreIrKey(entry.keyHi, entry.keyLo, entry.guestRip);
-    if (this.#entries.has(key)) {
-      this.#entries.delete(key);
-    } else if (this.#entries.size >= this.#maxEntries) {
-      const oldest = this.#entries.keys().next().value;
-      if (oldest !== undefined) this.#entries.delete(oldest);
+    const existing = this.#lookup(entry.keyHi, entry.keyLo, entry.guestRip);
+    if (existing) {
+      this.#lru.delete(existing);
+    } else if (this.#lru.size >= this.#maxEntries) {
+      const oldest = this.#lru.values().next().value;
+      if (oldest !== undefined) {
+        this.#lru.delete(oldest);
+        this.#removeFromIndex(oldest);
+        if (this.#lastLru === oldest) this.#lastLru = null;
+      }
     }
-    this.#entries.set(key, {
+    const stored = {
       keyHi: entry.keyHi,
       keyLo: entry.keyLo,
       guestRip: entry.guestRip,
@@ -53,17 +79,32 @@ export class GuestPreIrCache {
       module: entry.module,
       byteLength: entry.byteLength >>> 0,
       functionCount: entry.functionCount >>> 0,
-    });
+    };
+    let loMap = this.#index.get(stored.keyHi);
+    if (!loMap) {
+      loMap = new Map();
+      this.#index.set(stored.keyHi, loMap);
+    }
+    let ripMap = loMap.get(stored.keyLo);
+    if (!ripMap) {
+      ripMap = new Map();
+      loMap.set(stored.keyLo, ripMap);
+    }
+    ripMap.set(stored.guestRip, stored);
+    this.#lru.add(stored);
+    this.#lastLru = stored;
     return true;
   }
 
   peek(keyHi, keyLo, guestRip) {
-    const key = formatGuestPreIrKey(keyHi, keyLo, guestRip);
-    const entry = this.#entries.get(key);
+    const entry = this.#lookup(keyHi, keyLo, guestRip);
     if (!entry) return null;
-    // Refresh LRU order.
-    this.#entries.delete(key);
-    this.#entries.set(key, entry);
+    // Refresh LRU order only when not already at the MRU tail.
+    if (this.#lastLru !== entry) {
+      this.#lru.delete(entry);
+      this.#lru.add(entry);
+      this.#lastLru = entry;
+    }
     const token = this.#nextToken++;
     if (this.#pendingTokens.size >= MAX_PENDING_TOKENS) {
       const oldest = this.#pendingTokens.keys().next().value;
@@ -99,11 +140,13 @@ export class GuestPreIrCache {
   }
 
   exportEntries() {
-    return Array.from(this.#entries.values());
+    return Array.from(this.#lru);
   }
 
   clear() {
-    this.#entries.clear();
+    this.#index.clear();
+    this.#lru.clear();
+    this.#lastLru = null;
     this.#pendingTokens.clear();
   }
 }
