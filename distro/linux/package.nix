@@ -23,7 +23,7 @@
     owner = "wasys-dev";
     repo = "linux";
     rev = "3bd582f3114a8c52766f471842da463a42a19028";
-    hash = "sha256-EUNP6u3oN9NYQjIWPU9tBmfvxLMqeDjt/8fW63rInok=";
+    hash = "sha256-QwUG2owkfPNuUlg/pMepgt9+i8ERlF600/9Kxgj9mrI=";
   },
 }:
 
