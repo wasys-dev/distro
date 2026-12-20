@@ -910,36 +910,43 @@ export function prepare_wasm_dynamic_tail_calls(module: Uint8Array): PreparedDyn
   const source = new Uint8Array(module);
   const enabled = read_wasm_dynamic_tail_abi(source);
   const imports = read_wasm_dynamic_imports(source);
-  const tableImports = imports.filter(
-    (entry): entry is Extract<WasmDynamicImport, { kind: "table" }> => entry.kind === "table",
-  );
-  const reservedImports = tableImports.filter(
-    (entry) => entry.module === "env" && entry.name === dynamic_tail_table_import,
-  );
-  if (!enabled) {
-    if (reservedImports.length) throw new Error("dynamic tail table import requires ABI marker");
-    return { bytes: source, enabled: false, redirectedCalls: 0, tailTableRequired: false };
-  }
-  if (reservedImports.length)
-    throw new Error("dynamic tail table import is reserved for loader transformation");
-
+  let hasReservedTable = false;
   let canonical = 0;
   let canonicalTable: Extract<WasmDynamicImport, { kind: "table" }> | undefined;
-  for (const entry of tableImports) {
-    if (entry.module === "env" && entry.name === "__indirect_function_table") {
-      canonical++;
-      canonicalTable = entry;
-    } else throw new Error("dynamic tail-call ABI does not support multiple tables");
+  let hasExtraTable = false;
+  let memoryCount = 0;
+  let firstMemory: Extract<WasmDynamicImport, { kind: "memory" }> | undefined;
+  let importedFunctions = 0;
+  for (let i = 0; i < imports.length; i++) {
+    const entry = imports[i]!;
+    if (entry.kind === "table") {
+      if (entry.module === "env" && entry.name === dynamic_tail_table_import) {
+        hasReservedTable = true;
+      } else if (entry.module === "env" && entry.name === "__indirect_function_table") {
+        canonical++;
+        canonicalTable = entry;
+      } else {
+        hasExtraTable = true;
+      }
+    } else if (entry.kind === "memory") {
+      if (memoryCount === 0) firstMemory = entry;
+      memoryCount++;
+    } else if (entry.kind === "function") {
+      importedFunctions++;
+    }
   }
+  if (!enabled) {
+    if (hasReservedTable) throw new Error("dynamic tail table import requires ABI marker");
+    return { bytes: source, enabled: false, redirectedCalls: 0, tailTableRequired: false };
+  }
+  if (hasReservedTable)
+    throw new Error("dynamic tail table import is reserved for loader transformation");
+  if (hasExtraTable) throw new Error("dynamic tail-call ABI does not support multiple tables");
   if (canonical !== 1 || !canonicalTable)
     throw new Error("dynamic tail-call ABI requires one canonical function table");
-  const memories = imports.filter(
-    (entry): entry is Extract<WasmDynamicImport, { kind: "memory" }> => entry.kind === "memory",
-  );
-  const importedFunctions = imports.filter((entry) => entry.kind === "function").length;
-  if (memories.length > 1)
+  if (memoryCount > 1)
     throw new Error("dynamic tail-call ABI does not support multiple memories");
-  const address = memories[0]?.type.address ?? "i32";
+  const address = firstMemory?.type.address ?? "i32";
   let importSection: { start: number; end: number; payload: Cursor } | undefined;
   let codeSection: { start: number; end: number; payload: Uint8Array } | undefined;
   const input = new Cursor(source, 8);
