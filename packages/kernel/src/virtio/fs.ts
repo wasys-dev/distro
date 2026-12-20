@@ -599,11 +599,16 @@ function validate_name(name: string) {
 }
 
 function concatenate(buffers: readonly VirtqueueBuffer[], writable: boolean) {
-  const selected = buffers.filter((buffer) => buffer.writable === writable);
-  const length = selected.reduce((total, buffer) => total + buffer.array.byteLength, 0);
+  let length = 0;
+  for (let i = 0; i < buffers.length; i++) {
+    const buffer = buffers[i]!;
+    if (buffer.writable === writable) length += buffer.array.byteLength;
+  }
   const result = new Uint8Array(length);
   let offset = 0;
-  for (const buffer of selected) {
+  for (let i = 0; i < buffers.length; i++) {
+    const buffer = buffers[i]!;
+    if (buffer.writable !== writable) continue;
     result.set(buffer.array, offset);
     offset += buffer.array.byteLength;
   }
@@ -612,11 +617,14 @@ function concatenate(buffers: readonly VirtqueueBuffer[], writable: boolean) {
 
 function scatter(buffers: readonly VirtqueueBuffer[], data: Uint8Array) {
   let offset = 0;
-  for (const buffer of buffers) {
+  for (let i = 0; i < buffers.length; i++) {
+    const buffer = buffers[i]!;
     if (!buffer.writable) continue;
     const length = Math.min(buffer.array.byteLength, data.byteLength - offset);
     if (length <= 0) break;
-    buffer.array.set(data.subarray(offset, offset + length));
+    buffer.array.set(
+      offset === 0 && length === data.byteLength ? data : data.subarray(offset, offset + length),
+    );
     offset += length;
   }
   if (offset !== data.byteLength) {
