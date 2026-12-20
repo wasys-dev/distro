@@ -76,24 +76,38 @@ function validFeatureBits(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0x7fffffff;
 }
 
+const usesForkContinuationCache = new WeakMap<WebAssembly.Module, boolean>();
+const forkContinuationExportsSupportedCache = new WeakMap<WebAssembly.Module, boolean>();
+
 export function uses_fork_continuation(module: WebAssembly.Module): boolean {
-  return (
-    WebAssembly.Module.imports(module).some((e) => e.module === "linux_fork") ||
-    WebAssembly.Module.exports(module).some((e) => e.name === "__wasm_fork_abi")
-  );
+  let cached = usesForkContinuationCache.get(module);
+  if (cached === undefined) {
+    cached =
+      WebAssembly.Module.imports(module).some((e) => e.module === "linux_fork") ||
+      WebAssembly.Module.exports(module).some((e) => e.name === "__wasm_fork_abi");
+    usesForkContinuationCache.set(module, cached);
+  }
+  return cached;
 }
 
 export function fork_continuation_exports_supported(module: WebAssembly.Module): boolean {
-  if (!uses_fork_continuation(module)) return true;
-  const exports = WebAssembly.Module.exports(module);
-  return (
-    functions.every((name) => exports.some((e) => e.name === name && e.kind === "function")) &&
-    globals.every((name) => exports.some((e) => e.name === name && e.kind === "global")) &&
-    (!exports.some((e) => e.name === "__wasm_fork_syscall_abi") ||
-      ["__wasm_fork_syscall_abi", "__wasm_fork_descriptor"].every((name) =>
-        exports.some((e) => e.name === name && e.kind === "function"),
-      ))
-  );
+  let cached = forkContinuationExportsSupportedCache.get(module);
+  if (cached === undefined) {
+    if (!uses_fork_continuation(module)) {
+      cached = true;
+    } else {
+      const exports = WebAssembly.Module.exports(module);
+      cached =
+        functions.every((name) => exports.some((e) => e.name === name && e.kind === "function")) &&
+        globals.every((name) => exports.some((e) => e.name === name && e.kind === "global")) &&
+        (!exports.some((e) => e.name === "__wasm_fork_syscall_abi") ||
+          ["__wasm_fork_syscall_abi", "__wasm_fork_descriptor"].every((name) =>
+            exports.some((e) => e.name === name && e.kind === "function"),
+          ));
+    }
+    forkContinuationExportsSupportedCache.set(module, cached);
+  }
+  return cached;
 }
 
 // Linux/Wasm's existing clone ABI is (callback, argument, flags, ptid, ctid,

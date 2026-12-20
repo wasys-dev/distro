@@ -42,6 +42,19 @@ function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][
 }
 
 const forkAdviceExportCache = new WeakMap<WebAssembly.Module, boolean>();
+const moduleImportNamesCache = new WeakMap<WebAssembly.Module, Set<string>>();
+
+function module_has_import_namespace(module: WebAssembly.Module, name: string): boolean {
+  let cached = moduleImportNamesCache.get(module);
+  if (!cached) {
+    cached = new Set<string>();
+    for (const entry of WebAssembly.Module.imports(module)) {
+      cached.add(entry.module);
+    }
+    moduleImportNamesCache.set(module, cached);
+  }
+  return cached.has(name);
+}
 
 function module_has_fork_advice(module: WebAssembly.Module): boolean {
   let cached = forkAdviceExportCache.get(module);
@@ -689,9 +702,7 @@ function user_imports({
     const kernel_instance = get_kernel_instance();
     const enter_kernel = bind_kernel_entry(kernel_instance.exports, kernel_address);
     const read_thread_area = () => enter_kernel(kernel_instance.exports.get_thread_area, true);
-    const poll2 = WebAssembly.Module.imports(context.module).some(
-      (entry) => entry.module === "linux_user_poll",
-    );
+    const poll2 = module_has_import_namespace(context.module, "linux_user_poll");
     const poll_thread = poll2 ? user_poll_thread(context.address, read_thread_area) : undefined;
     const thread_area_cache =
       !uses_fork_continuation(context.module) && !poll_thread
@@ -1738,9 +1749,7 @@ function user_imports({
       dynamic = create_dynamic_process(context.dynamic.worker_snapshot);
       context.dynamic.worker_snapshot = dynamic.copyInitialWorkerReplay();
     }
-    if (
-      WebAssembly.Module.imports(context.module).some((entry) => entry.module === "linux_user_poll")
-    ) {
+    if (module_has_import_namespace(context.module, "linux_user_poll")) {
       const abi = created.exports.__wasm_user_poll_abi;
       assert(
         typeof abi === "function" && abi.length === 0 && abi() === (poll2 ? 2 : 1),
@@ -1929,9 +1938,7 @@ function user_imports({
           if (!memory_import || !user_poll_globals_supported(globals, kernel_address)) return -8; // exec format error
 
           module = new WebAssembly.Module(bytes);
-          const dynamic_profile = WebAssembly.Module.imports(module).some(
-            (entry) => entry.module === "linux_dlopen",
-          );
+          const dynamic_profile = module_has_import_namespace(module, "linux_dlopen");
           if (dynamic_profile) {
             if (uses_fork_continuation(module)) return -8;
             if (get_kernel_instance().exports.dynamic_file_pin_abi?.() !== 1) return -8;
@@ -1948,9 +1955,7 @@ function user_imports({
             !fork_child_return_supported(get_kernel_instance().exports)
           )
             return -8;
-          if (
-            WebAssembly.Module.imports(module).some((entry) => entry.module === "linux_user_poll")
-          ) {
+          if (module_has_import_namespace(module, "linux_user_poll")) {
             const exports = get_kernel_instance().exports;
             if (
               typeof exports.user_poll !== "function" ||
