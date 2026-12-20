@@ -121,18 +121,39 @@ pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       scripts/config --enable WASM_VTIME --disable TICK_CPU_ACCOUNTING \
         --enable VIRT_CPU_ACCOUNTING_GEN --enable CONTEXT_TRACKING_USER_FORCE
     ''}
-    ${lib.optionalString userNamespaceCandidate ''
-      scripts/config --enable USER_NS
-    ''}
+    ${
+      if userNamespaceCandidate then
+        ''
+          scripts/config --enable USER_NS
+        ''
+      else
+        ''
+          scripts/config --disable USER_NS
+        ''
+    }
     ${lib.optionalString elfContainerCandidate ''
       scripts/config --enable WASM_ELF_CONTAINER
     ''}
-    ${lib.optionalString checkpointRestoreCandidate ''
-      scripts/config --enable CHECKPOINT_RESTORE
-    ''}
-    ${lib.optionalString ninepCandidate ''
-      scripts/config --enable NET_9P --enable NET_9P_FD --enable 9P_FS
-    ''}
+    ${
+      if checkpointRestoreCandidate then
+        ''
+          scripts/config --enable CHECKPOINT_RESTORE
+        ''
+      else
+        ''
+          scripts/config --disable CHECKPOINT_RESTORE
+        ''
+    }
+    ${
+      if ninepCandidate then
+        ''
+          scripts/config --enable NET_9P --enable NET_9P_FD --enable 9P_FS
+        ''
+      else
+        ''
+          scripts/config --disable NET_9P --disable NET_9P_FD --disable 9P_FS
+        ''
+    }
     scripts/config --enable MEMFD_CREATE
     # Allocate loop devices on demand through /dev/loop-control.
     scripts/config --enable BLK_DEV_LOOP --set-val BLK_DEV_LOOP_MIN_COUNT 0
