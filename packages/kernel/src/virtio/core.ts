@@ -109,6 +109,22 @@ export interface VirtqueueCompletion {
   outputs: VirtqueueOutput[];
 }
 
+let cached_data_view_buf: ArrayBufferLike | null = null;
+let cached_data_view_obj: DataView | null = null;
+function cached_data_view(buffer: ArrayBufferLike): DataView {
+  if (
+    cached_data_view_obj &&
+    cached_data_view_buf === buffer &&
+    cached_data_view_obj.byteLength === buffer.byteLength
+  ) {
+    return cached_data_view_obj;
+  }
+  const view = new DataView(buffer);
+  cached_data_view_buf = buffer;
+  cached_data_view_obj = view;
+  return view;
+}
+
 export function publish_virtqueue_completion(
   memory: WebAssembly.Memory,
   completion: VirtqueueCompletion,
@@ -123,7 +139,7 @@ export function publish_virtqueue_completion(
     completion.descriptor_address + VirtqDescriptor.size,
   );
   const descriptor = VirtqDescriptor.get(
-    new DataView(descriptorBuffer),
+    cached_data_view(descriptorBuffer),
     completion.descriptor_address,
   );
   descriptor.id = completion.id;
@@ -166,7 +182,7 @@ class PackedVirtqueue implements Virtqueue {
   #descriptor(index: number) {
     const offset = this.#desc_addr + VirtqDescriptor.size * index;
     const desc = VirtqDescriptor.get(
-      new DataView(ensure_memory_buffer(this.#memory, offset + VirtqDescriptor.size)),
+      cached_data_view(ensure_memory_buffer(this.#memory, offset + VirtqDescriptor.size)),
       offset,
     );
     return {
@@ -180,7 +196,7 @@ class PackedVirtqueue implements Virtqueue {
   #indirect_descriptors(address: number, count: number) {
     const descriptors: Descriptor[] = [];
     const buffer = ensure_memory_buffer(this.#memory, address + VirtqDescriptor.size * count);
-    const view = new DataView(buffer);
+    const view = cached_data_view(buffer);
     for (let i = 0; i < count; i++) {
       const desc = VirtqDescriptor.get(view, address + VirtqDescriptor.size * i);
       descriptors.push({
@@ -252,7 +268,7 @@ class PackedVirtqueue implements Virtqueue {
 
     const offset = this.#desc_addr + VirtqDescriptor.size * this.#used_idx;
     const desc = VirtqDescriptor.get(
-      new DataView(ensure_memory_buffer(this.#memory, offset + VirtqDescriptor.size)),
+      cached_data_view(ensure_memory_buffer(this.#memory, offset + VirtqDescriptor.size)),
       offset,
     );
     const avail = (desc.flags & DescriptorFlags.AVAIL) !== 0;
