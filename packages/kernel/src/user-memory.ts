@@ -9,20 +9,31 @@ import {
   type WasmAddress,
 } from "./wasm.ts";
 
-function user_prefix(
-  user: WebAssembly.Memory,
-  pointer: WasmAddress,
-  count: number,
-): Uint8Array | null {
-  if (pointer === 0 || pointer === 0n) return null;
-  try {
-    const offset = wasm_pointer_to_number(pointer);
-    refresh_memory_range(user, pointer, count);
-    const available = user.buffer.byteLength - offset;
-    return available < 0 ? null : memory_bytes(user, offset, Math.min(count, available));
-  } catch {
-    return null;
+let cached_kernel_buf: ArrayBufferLike | null = null;
+let cached_kernel_view: Uint8Array | null = null;
+let cached_user_buf: ArrayBufferLike | null = null;
+let cached_user_view: Uint8Array | null = null;
+
+function get_kernel_view(memory: WebAssembly.Memory): Uint8Array {
+  const buf = memory.buffer;
+  if (cached_kernel_view && cached_kernel_buf === buf && cached_kernel_view.byteLength === buf.byteLength) {
+    return cached_kernel_view;
   }
+  const view = new Uint8Array(buf);
+  cached_kernel_buf = buf;
+  cached_kernel_view = view;
+  return view;
+}
+
+function get_user_view(memory: WebAssembly.Memory): Uint8Array {
+  const buf = memory.buffer;
+  if (cached_user_view && cached_user_buf === buf && cached_user_view.byteLength === buf.byteLength) {
+    return cached_user_view;
+  }
+  const view = new Uint8Array(buf);
+  cached_user_buf = buf;
+  cached_user_view = view;
+  return view;
 }
 
 function copy(
@@ -35,24 +46,42 @@ function copy(
 ): number {
   const count = wasm_size_to_number(length);
   if (!count) return 0;
-  let kernelBytes;
+  let kernelOff: number;
+  let kernelView: Uint8Array;
   try {
     refresh_memory_range(kernel, kernelPointer, count);
-    kernelBytes = memory_bytes(kernel, wasm_pointer_to_number(kernelPointer), count);
+    kernelOff = wasm_pointer_to_number(kernelPointer);
+    kernelView = get_kernel_view(kernel);
   } catch {
     return count;
   }
-  const prefix = user_prefix(user, userPointer, count);
-  if (!kernelBytes || !prefix) return count;
+  if (kernelOff < 0 || kernelOff + count > kernelView.byteLength) return count;
+  if (userPointer === 0 || userPointer === 0n) return count;
+  let userOff: number;
+  let userView: Uint8Array;
   try {
-    if (toUser) {
-      const source =
-        prefix.byteLength === count ? kernelBytes : kernelBytes.subarray(0, prefix.byteLength);
-      prefix.set(source);
+    userOff = wasm_pointer_to_number(userPointer);
+    refresh_memory_range(user, userPointer, count);
+    userView = get_user_view(user);
+  } catch {
+    return count;
+  }
+  const available = userView.byteLength - userOff;
+  if (userOff < 0 || available <= 0) return count;
+  const n = count < available ? count : available;
+  try {
+    if (n <= 32) {
+      if (toUser) {
+        for (let i = 0; i < n; i++) userView[userOff + i] = kernelView[kernelOff + i]!;
+      } else {
+        for (let i = 0; i < n; i++) kernelView[kernelOff + i] = userView[userOff + i]!;
+      }
+    } else if (toUser) {
+      userView.set(kernelView.subarray(kernelOff, kernelOff + n), userOff);
     } else {
-      kernelBytes.set(prefix);
+      kernelView.set(userView.subarray(userOff, userOff + n), kernelOff);
     }
-    return count - prefix.byteLength;
+    return count - n;
   } catch {
     return count;
   }
@@ -85,11 +114,22 @@ export function clear_user_memory(
 ): number {
   const count = wasm_size_to_number(length);
   if (!count) return 0;
-  const output = user_prefix(user, to, count);
-  if (!output) return count;
+  if (to === 0 || to === 0n) return count;
+  let userOff: number;
+  let userView: Uint8Array;
   try {
-    output.fill(0);
-    return count - output.byteLength;
+    userOff = wasm_pointer_to_number(to);
+    refresh_memory_range(user, to, count);
+    userView = get_user_view(user);
+  } catch {
+    return count;
+  }
+  const available = userView.byteLength - userOff;
+  if (userOff < 0 || available <= 0) return count;
+  const n = count < available ? count : available;
+  try {
+    userView.fill(0, userOff, userOff + n);
+    return count - n;
   } catch {
     return count;
   }
