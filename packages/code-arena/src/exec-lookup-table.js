@@ -105,10 +105,15 @@ export function createExecLookupTable({
       throw new RangeError("lookup key address cannot be 0");
     }
     const arr = view();
-    let idx = hashAddr(key);
+    const hashIdx = hashAddr(key);
+    let idx = hashIdx;
+    let emptyIdx = -1;
     for (let step = 0; step < capacity; step++) {
       const k = arr[idx * 2];
-      if (k === 0n) break;
+      if (k === 0n) {
+        emptyIdx = idx;
+        break;
+      }
       if (k === key) {
         arr[idx * 2 + 1] = val;
         return true;
@@ -116,6 +121,7 @@ export function createExecLookupTable({
       idx = (idx + 1) & maskNum;
     }
 
+    let evicted = false;
     if (maxLoadFactor !== null && (count + 1) / capacity > maxLoadFactor) {
       for (let s = 0; s < capacity; s++) {
         const pos = (evictHand + s) & maskNum;
@@ -125,13 +131,21 @@ export function createExecLookupTable({
           del(evictedKey);
           evictHand = (pos + 1) & maskNum;
           evictions++;
+          evicted = true;
           if (typeof onEvict === "function") onEvict(evictedKey, evictedVal);
           break;
         }
       }
     }
 
-    idx = hashAddr(key);
+    if (!evicted && emptyIdx >= 0) {
+      arr[emptyIdx * 2] = key;
+      arr[emptyIdx * 2 + 1] = val;
+      count++;
+      return true;
+    }
+
+    idx = hashIdx;
     for (let step = 0; step < capacity; step++) {
       const k = arr[idx * 2];
       if (k === 0n) {
