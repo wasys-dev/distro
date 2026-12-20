@@ -321,8 +321,10 @@ function create_vsock_connection(
       if (buffered + data.byteLength > DEFAULT_VSOCK_BUF_ALLOC) return false;
       bytes_received = (bytes_received + data.byteLength) >>> 0;
       const waiter = read_waiters.shift();
+      // `read_tx_packet` always hands over a freshly allocated copy (via concat_bytes),
+      // so buffering directly avoids a redundant second copy per packet.
       if (waiter) waiter(data);
-      else read_buffer.push(data.slice());
+      else read_buffer.push(data);
       return true;
     },
     receive_shutdown(flags) {
