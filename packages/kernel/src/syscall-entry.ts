@@ -421,10 +421,10 @@ function compile_direct_entry(narrow: boolean, vdso: boolean, tryLeaf0: boolean)
         ...i64Const(-172),
         0x7c,
         0x42,
-        1,
-        0x58, // (nr - 172) <=u 1
+        5,
+        0x58, // (nr - 172) <=u 5 (getpid/getppid/getuid/geteuid/getgid/getegid)
         0x04,
-        0x7e, // if (result i64) getpid / getppid
+        0x7e, // if (result i64) getpid..getegid
         0x20,
         0,
         0x10,
