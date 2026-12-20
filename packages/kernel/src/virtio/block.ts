@@ -177,13 +177,21 @@ export function blockDevice(storage: BlockDeviceStorage): VirtioDevice {
         status_desc.array[0] = value;
       }
 
+      function sum_desc_bytes(): bigint {
+        let sum = 0n;
+        for (let i = 0; i < data.length; i++) {
+          sum += BigInt(data[i]!.array.byteLength);
+        }
+        return sum;
+      }
+
       let n = 0;
       const byteOffset = request.sector * 512n;
       if (
         request.type === BlockDeviceRequestType.IN ||
         request.type === BlockDeviceRequestType.OUT
       ) {
-        const length = data.reduce((sum, desc) => sum + BigInt(desc.array.byteLength), 0n);
+        const length = sum_desc_bytes();
         if (byteOffset + length > BigInt(capacity)) {
           set_status(BlockDeviceStatus.IOERR);
           chain.release(1);
@@ -260,7 +268,7 @@ export function blockDevice(storage: BlockDeviceStorage): VirtioDevice {
             set_status(storage.write ? BlockDeviceStatus.UNSUPP : BlockDeviceStatus.IOERR);
             break;
           }
-          const length = data.reduce((sum, desc) => sum + BigInt(desc.array.byteLength), 0n);
+          const length = sum_desc_bytes();
           if (length !== BigInt(BlockDeviceRange.size) || data.some((desc) => desc.writable)) {
             set_status(BlockDeviceStatus.IOERR);
             break;
@@ -301,7 +309,7 @@ export function blockDevice(storage: BlockDeviceStorage): VirtioDevice {
             set_status(BlockDeviceStatus.UNSUPP);
             break;
           }
-          const length = data.reduce((sum, desc) => sum + BigInt(desc.array.byteLength), 0n);
+          const length = sum_desc_bytes();
           if (data.some((desc) => !desc.writable) || length < BigInt(identity.byteLength)) {
             set_status(BlockDeviceStatus.IOERR);
             break;
