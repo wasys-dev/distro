@@ -246,7 +246,6 @@ function createCacheHost(options, emit) {
       }
       const data = received?.message;
       if (!data) return;
-      pending.finish(data);
       const deltaRows = Array.isArray(data.deltaRows)
         ? data.deltaRows
         : Array.isArray(data.rows)
@@ -258,6 +257,9 @@ function createCacheHost(options, emit) {
         deltaRows,
         compiledModules: data.compiledModules ?? null,
       });
+      // Pass null so the awaiting hydrateFromHost promise does not apply the
+      // same snapshot a second time asynchronously.
+      pending.finish(null);
     } catch {}
   };
 
