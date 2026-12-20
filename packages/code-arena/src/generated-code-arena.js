@@ -67,7 +67,7 @@ export class GeneratedCodeArena {
     this.#maxSlots = maxSlots;
     this.#maxBytes = maxBytes;
     this.#codeCache = codeCache ?? null;
-    this.#gcNudger = gcNudger ?? (this.#codeCache ? null : createWasmModuleGcNudger());
+    this.#gcNudger = gcNudger ?? createWasmModuleGcNudger();
     if (this.#codeCache) {
       const beforeCompile = (owned) => inspectGeneratedCode(owned, this.#pendingFunctionCount);
       this.#cacheOptsCopy = { takeOwnership: false, beforeCompile };
