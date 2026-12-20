@@ -110,6 +110,8 @@ export interface UserContext {
   transformMeta?: ReadonlyMap<string, unknown>;
   /** Optional SharedArrayBuffer coordinating cross-Worker executable arena state. */
   execSab?: SharedArrayBuffer;
+  /** Worker-local preinstantiated exec slot, consumed once by create_instance(). */
+  preinstantiated?: unknown;
   dynamic?: {
     table: WasmTableType;
     signatures: Map<string, string>;

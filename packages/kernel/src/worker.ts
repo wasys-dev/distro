@@ -7,7 +7,9 @@ import {
   resolveExecMemoryMaximum,
 } from "./exec-cache-key.ts";
 import {
+  ActiveUserBindingHolder,
   StandbyPreinstantiatedExec,
+  canPreinstantiateImports,
   wasmModuleHasStartSection,
 } from "./exec-preinstance.ts";
 import { create_wasm_halt } from "./kernel-halt.ts";
@@ -32,12 +34,19 @@ type ExecModuleCacheEntry = SharedExecModuleEntry;
 const MAX_EXEC_MODULE_BYTES = 256 * 1024 * 1024;
 const EXEC_MODULE_CACHE_MAX = 8;
 const EXEC_MODULE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+interface PreinstantiatedExecSlot {
+  memory: WebAssembly.Memory;
+  maximumPages: number;
+  instance: WebAssembly.Instance;
+  holder: ActiveUserBindingHolder<WebAssembly.Imports>;
+  adapters: WorkerImportInstance[];
+  retire?: () => void;
+  resolvers: Array<(index: number) => CallableFunction | null>;
+}
+
 const execModuleCache = new Map<string, ExecModuleCacheEntry>();
 const execFileCache = new ExecFileCache<ExecModuleCacheEntry>(256);
-const standbyExecSlot = new StandbyPreinstantiatedExec<{
-  memory: WebAssembly.Memory;
-  instance: WebAssembly.Instance;
-}>();
+const standbyExecSlot = new StandbyPreinstantiatedExec<PreinstantiatedExecSlot>();
 let execModuleCacheBytes = 0;
 
 function seedExecModuleCache(entries?: readonly [string, SharedExecModuleEntry][]): void {
@@ -777,7 +786,10 @@ function user_imports({
         workerImportHostFunctions.set(namespace, merged);
       }
     };
+    const pre = context.preinstantiated as PreinstantiatedExecSlot | undefined;
+    context.preinstantiated = undefined;
     try {
+      if (!pre) {
       for (const { id, provider } of workerImportProviders) {
         const adapter = provider.createInstance({
           module: context.module,
@@ -794,6 +806,7 @@ function user_imports({
           throw new TypeError(`Worker import provider ${id} returned an invalid instance`);
         workerImportAdapters.push(adapter);
         mergeProviderImports(adapter);
+      }
       }
     } catch (error) {
       for (const adapter of workerImportAdapters) {
@@ -1614,7 +1627,7 @@ function user_imports({
         ? kernel_instance.exports.vfs_ino_dirty_span
         : () => -1n;
     try {
-      created = new WebAssembly.Instance(context.module, {
+      const liveImports: WebAssembly.Imports = {
         linux_user_poll: poll_thread
           ? { checkpoint, poll_needed, thread_pointer: poll_thread.global }
           : { checkpoint, poll_needed },
@@ -1739,25 +1752,41 @@ function user_imports({
         },
         linux_signal_cancel: { abi: () => 1 },
         ...workerImportImports,
-      });
+      };
+      if (pre) {
+        pre.holder.bind(liveImports);
+        created = pre.instance;
+      } else {
+        created = new WebAssembly.Instance(context.module, liveImports);
+      }
     } catch (error) {
-      retireWorkerImports?.();
+      if (pre) {
+        pre.holder.unbind();
+        pre.retire?.();
+      } else {
+        retireWorkerImports?.();
+      }
       throw error;
     }
-    if (retireWorkerImports) {
-      active_worker_import_retirements.add(retireWorkerImports);
-      workerImportRetirements.set(created, retireWorkerImports);
+    const activeRetire = pre ? pre.retire : retireWorkerImports;
+    if (activeRetire) {
+      active_worker_import_retirements.add(activeRetire);
+      workerImportRetirements.set(created, activeRetire);
     }
-    const resolvers = workerImportAdapters.flatMap((adapter) =>
-      typeof adapter.resolveTableFunction === "function"
-        ? [adapter.resolveTableFunction.bind(adapter)]
-        : [],
-    );
+    const resolvers = pre
+      ? pre.resolvers
+      : workerImportAdapters.flatMap((adapter) =>
+          typeof adapter.resolveTableFunction === "function"
+            ? [adapter.resolveTableFunction.bind(adapter)]
+            : [],
+        );
     if (resolvers.length > 0) {
       workerImportTableResolvers.set(created, resolvers);
     }
-    for (const adapter of workerImportAdapters) {
-      adapter.onInstantiated?.(created);
+    if (!pre) {
+      for (const adapter of workerImportAdapters) {
+        adapter.onInstantiated?.(created);
+      }
     }
     if (
       context.dynamic?.worker_snapshot !== undefined &&
@@ -2002,6 +2031,7 @@ function user_imports({
         );
         const cacheKey = canUseExecCache ? `${kernel_address}:${digestBytes(bytes)}` : "";
         const cached = canUseExecCache ? execModuleCache.get(cacheKey) : undefined;
+        let claimedPreinst: PreinstantiatedExecSlot | undefined;
         if (cached && cached.byteLength === bytes.byteLength) {
           execModuleCache.delete(cacheKey);
           execModuleCache.set(cacheKey, cached);
@@ -2021,6 +2051,8 @@ function user_imports({
           module = cached.module;
           minimum = cached.minimum;
           maximum = Math.min(cached.rawMaximum, rlimit_pages);
+          const claimed = standbyExecSlot.claim(cacheKey, maximum);
+          if (claimed) claimedPreinst = claimed.value;
           if (cached.dynamicTemplate) {
             dynamic = {
               ...cloneDynamicTemplate(cached.dynamicTemplate),
@@ -2148,18 +2180,31 @@ function user_imports({
         }
         }
 
-        if (maximum < minimum) return -12; // out of memory
+        if (maximum < minimum) {
+          claimedPreinst?.holder.unbind();
+          claimedPreinst?.retire?.();
+          return -12; // out of memory
+        }
 
         let allocated: ReturnType<typeof allocate_shared_memory>;
-        try {
-          allocated = allocate_shared_memory(minimum, maximum, undefined, kernel_address);
-        } catch {
-          return -12; // out of memory
+        if (claimedPreinst) {
+          allocated = {
+            memory: claimedPreinst.memory,
+            maximum_pages: claimedPreinst.maximumPages,
+            address: kernel_address,
+          };
+        } else {
+          try {
+            allocated = allocate_shared_memory(minimum, maximum, undefined, kernel_address);
+          } catch {
+            return -12; // out of memory
+          }
         }
 
         const next_context = {
           module,
           ...allocated,
+          ...(claimedPreinst ? { preinstantiated: claimedPreinst } : {}),
           ...(dynamic ? { dynamic } : {}),
           ...(contextTransformMeta ? { transformMeta: contextTransformMeta } : {}),
           ...(contextExecSab ? { execSab: contextExecSab } : {}),
@@ -3009,6 +3054,7 @@ function start(
   }
 
   function start_with_shared_ack(init: InitMessage): void {
+  worker_started = true;
   if (init.dynamic_thread_worker && init.user?.dynamic?.active_workers) {
     active_dynamic_worker_state = init.user.dynamic.active_workers;
   }
@@ -3072,6 +3118,147 @@ function start(
     .catch((error) => handleStartError(error, true));
 }
 
+  let worker_started = false;
+  let resolved_prewarm_providers: LoadedWorkerImportProvider[] | null = null;
+
+  function tryPreinstantiateStandbyExec(
+    key: string,
+    entry: SharedExecModuleEntry,
+    providers: readonly LoadedWorkerImportProvider[],
+  ): void {
+    if (worker_started || standbyExecSlot.hasSlot) return;
+    if (entry.hasStartSection !== false) return;
+    if (!standbyExecSlot.canStore(entry.minimum, false)) return;
+    if (providers.some((p) => typeof p.provider.transformModule === "function")) return;
+    const address: WasmAddressType | null = key.startsWith("i64:")
+      ? "i64"
+      : key.startsWith("i32:")
+        ? "i32"
+        : null;
+    if (!address) return;
+    const imports = WebAssembly.Module.imports(entry.module);
+    if (imports.some((imp) => imp.kind === "global" || imp.kind === "table")) return;
+    const providerImports: Record<string, Record<string, unknown>> = Object.create(null);
+    const adapters: WorkerImportInstance[] = [];
+    let created: WebAssembly.Instance | undefined;
+    let allocated: ReturnType<typeof allocate_shared_memory>;
+    try {
+      allocated = allocate_shared_memory(entry.minimum, entry.rawMaximum, undefined, address);
+    } catch {
+      return;
+    }
+    const retire = () => {
+      for (const adapter of adapters) {
+        try {
+          adapter.retire?.();
+        } catch {}
+      }
+      adapters.length = 0;
+    };
+    try {
+      for (const { id, provider } of providers) {
+        const adapter = provider.createInstance({
+          module: entry.module,
+          memory: allocated.memory,
+          address,
+          getMainInstance: () => created!,
+          getTailTable: () => null,
+          transformMeta: undefined,
+          sharedExecSab: null,
+          emit: (message, transfer) =>
+            postMessage({ type: "worker_extension", provider: id, message }, transfer),
+        });
+        if (!adapter || typeof adapter !== "object") {
+          retire();
+          return;
+        }
+        adapters.push(adapter);
+        for (const [ns, values] of Object.entries(adapter.imports ?? {})) {
+          if (!values || typeof values !== "object") {
+            retire();
+            return;
+          }
+          const target = providerImports[ns] ?? (providerImports[ns] = Object.create(null));
+          for (const [name, value] of Object.entries(values)) {
+            target[name] = value;
+          }
+        }
+      }
+      const extraNamespaces = new Set(Object.keys(providerImports));
+      if (!canPreinstantiateImports(imports, extraNamespaces)) {
+        retire();
+        return;
+      }
+      const holder = new ActiveUserBindingHolder<WebAssembly.Imports>();
+      const proxyImports: Record<string, Record<string, unknown>> = Object.create(null);
+      proxyImports.env = { memory: allocated.memory };
+      for (const [ns, values] of Object.entries(providerImports)) {
+        proxyImports[ns] = values;
+      }
+      for (const imp of imports) {
+        if (imp.kind !== "function" || extraNamespaces.has(imp.module)) continue;
+        const ns = proxyImports[imp.module] ?? (proxyImports[imp.module] = Object.create(null));
+        const modName = imp.module;
+        const fnName = imp.name;
+        ns[fnName] = (...args: unknown[]) => {
+          const live = holder.require()[modName] as Record<string, (...a: unknown[]) => unknown> | undefined;
+          const fn = live?.[fnName];
+          if (typeof fn !== "function") {
+            throw new Error(`missing rebound import ${modName}.${fnName}`);
+          }
+          return fn(...args);
+        };
+      }
+      created = new WebAssembly.Instance(entry.module, proxyImports as WebAssembly.Imports);
+      for (const adapter of adapters) {
+        adapter.onInstantiated?.(created);
+      }
+      const resolvers = adapters.flatMap((adapter) =>
+        typeof adapter.resolveTableFunction === "function"
+          ? [adapter.resolveTableFunction.bind(adapter)]
+          : [],
+      );
+      standbyExecSlot.store({
+        key,
+        minimumPages: entry.minimum,
+        maximumPages: allocated.maximum_pages,
+        hasStartSection: false,
+        value: {
+          memory: allocated.memory,
+          maximumPages: allocated.maximum_pages,
+          instance: created,
+          holder,
+          adapters,
+          retire,
+          resolvers,
+        },
+        dispose: () => {
+          holder.unbind();
+          retire();
+        },
+      });
+    } catch {
+      retire();
+    }
+  }
+
+  function schedulePreinstantiateStandby(providers: readonly LoadedWorkerImportProvider[]): void {
+    if (worker_started || standbyExecSlot.hasSlot || execModuleCache.size === 0) return;
+    // Prefer the largest eligible cached module (i.e. FEX.wasm over tiny helpers).
+    let bestKey: string | null = null;
+    let bestEntry: SharedExecModuleEntry | null = null;
+    for (const [k, e] of execModuleCache) {
+      if (e.hasStartSection !== false || !standbyExecSlot.canStore(e.minimum, false)) continue;
+      if (!bestEntry || e.byteLength > bestEntry.byteLength) {
+        bestKey = k;
+        bestEntry = e;
+      }
+    }
+    if (bestKey && bestEntry) {
+      tryPreinstantiateStandbyExec(bestKey, bestEntry, providers);
+    }
+  }
+
 listen_endpoint(endpoint, {
   message(raw) {
     const message = raw as
@@ -3083,6 +3270,9 @@ listen_endpoint(endpoint, {
       seedExecModuleCache([[message.key, message.entry]]);
       if (message.fileKey && message.entry) {
         execFileCache.set(message.fileKey, message.entry);
+      }
+      if (resolved_prewarm_providers) {
+        tryPreinstantiateStandbyExec(message.key, message.entry, resolved_prewarm_providers);
       }
       return;
     }
@@ -3096,11 +3286,18 @@ listen_endpoint(endpoint, {
           (provider, payload, transfer) =>
             postMessage({ type: "worker_extension", provider, message: payload }, transfer),
         );
-        void promise.catch(() => {});
+        void promise
+          .then((providers) => {
+            resolved_prewarm_providers = providers;
+            schedulePreinstantiateStandby(providers);
+          })
+          .catch(() => {});
         prewarmed_providers = {
           key: provider_cache_key(message.worker_import_providers),
           promise,
         };
+      } else if (resolved_prewarm_providers) {
+        schedulePreinstantiateStandby(resolved_prewarm_providers);
       }
       return;
     }
