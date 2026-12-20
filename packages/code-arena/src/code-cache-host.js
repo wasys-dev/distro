@@ -171,7 +171,8 @@ export function handleCodeCacheHostMessage(message, context = {}) {
                 }
             }
         }
-        if (batch && typeof indexedDB?.open === "function") {
+        if (batch) {
+            const hasIndexedDB = typeof indexedDB?.open === "function";
             if (!host.__fexCodeCacheHostSeen) {
                 host.__fexCodeCacheHostSeen = new Set();
             }
@@ -250,7 +251,7 @@ export function handleCodeCacheHostMessage(message, context = {}) {
                 for (let i = 0; i < hashes.length; i++)
                     seen.delete(hashes[i]);
             };
-            if (batch.clear || filtered.length > 0) {
+            if (hasIndexedDB && (batch.clear || filtered.length > 0)) {
                 if (batch.clear) {
                     const clearPacked = host.__fexCodeCacheHostPacked?.get(dbName);
                     if (clearPacked) {
@@ -725,7 +726,23 @@ export function handleCodeCacheHostMessage(message, context = {}) {
                 }
             };
             if (typeof indexedDB?.open !== "function") {
-                respond(null);
+                const mirrorEntry = host.__fexCodeCacheHostMirror?.get(dbName);
+                const hasCompiledMods = (host.__fexCodeCacheHostCompiledModules?.get(dbName)?.size ?? 0) > 0;
+                if (mirrorEntry?.rows?.size || hasCompiledMods) {
+                    const rows = mirrorEntry?.rows?.size ? Array.from(mirrorEntry.rows.values()) : [];
+                    try {
+                        sendHydrationReply(host, message, dbName, { rows });
+                    }
+                    catch { }
+                    finally {
+                        try {
+                            port.close?.();
+                        }
+                        catch { }
+                    }
+                } else {
+                    respond(null);
+                }
                 break;
             }
             if (!host.__fexCodeCacheHostDbs) {
