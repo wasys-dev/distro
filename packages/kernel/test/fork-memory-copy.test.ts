@@ -60,9 +60,9 @@ test("fork copy bounds aligned word scans to unaligned views and partial tails",
   }
 });
 
-test("fork copy detects every byte position around word and chunk boundaries", () => {
-  for (const byteOffset of [0, 1, 2, 3]) {
-    const length = pageSize + 8;
+test("fork copy detects every byte position around 8B u64, word, and chunk boundaries", () => {
+  for (const byteOffset of [0, 1, 2, 3, 4, 7]) {
+    const length = pageSize + 15;
     const source = new Uint8Array(new SharedArrayBuffer(length + byteOffset), byteOffset, length);
     for (const position of [
       0,
@@ -73,9 +73,13 @@ test("fork copy detects every byte position around word and chunk boundaries", (
       5,
       6,
       7,
+      pageSize - 8,
+      pageSize - 5,
       pageSize - 4,
       pageSize - 1,
       pageSize,
+      pageSize + 7,
+      pageSize + 8,
       length - 1,
     ]) {
       source[position] = 0x80;
