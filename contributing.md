@@ -10,11 +10,11 @@
 
 ## Repository layout
 
-- `packages/default.nix`: the wasm32 package scope. This attrset is the
+- `distro/default.nix`: the wasm32 package scope. This attrset is the
   product; every package is listed here.
-- `packages/*/package.nix`: package definitions, written like nixpkgs packages
+- `distro/*/package.nix`: package definitions, written like nixpkgs packages
   against the scope's wasm `stdenv`.
-- `packages/stdenv.nix`: the wasm stdenv — nixpkgs' generic stdenv with our
+- `distro/stdenv.nix`: the wasm stdenv — nixpkgs' generic stdenv with our
   fork toolchain behind its cc-wrapper.
 - `flake.nix`: pins nixpkgs and every package source, and instantiates the
   scope.
