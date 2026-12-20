@@ -351,6 +351,9 @@ function createCacheHost(options, emit) {
       if (data && Array.isArray(data.guestPreIrEntries)) {
         guestPreIrCache.hydrateEntries(data.guestPreIrEntries);
       }
+      if (data && Number.isInteger(data.guestPreIrGen)) {
+        knownGuestPreIrGen = Math.max(knownGuestPreIrGen, data.guestPreIrGen);
+      }
     } catch {}
   };
 

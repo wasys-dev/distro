@@ -5,7 +5,7 @@ export const GUEST_PRE_IR_OP_RECORD = -2;
 export const GUEST_PRE_IR_OP_BIND = -3;
 export const GUEST_PRE_IR_RECORD_BYTES = 48;
 export const GUEST_PRE_IR_BIND_BYTES = 16;
-export const GUEST_PRE_IR_MAX_SPAN_LEN = 4096;
+export const GUEST_PRE_IR_MAX_SPAN_LEN = 65536;
 export const GUEST_PRE_IR_DEFAULT_MAX_ENTRIES = 4096;
 const MAX_PENDING_TOKENS = 128;
 

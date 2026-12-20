@@ -187,4 +187,11 @@ test("GuestPreIrCache enforces LRU eviction and cross-Worker hydration via code-
   );
   assert.equal(replyUpdated?.guestPreIrGen, 2);
   assert.equal(replyUpdated?.guestPreIrEntries?.length, 3);
+
+  // Span length boundaries matching fex-wasm-jit kGuestPreIRMaxSpan (65536).
+  const spanCache = new GuestPreIrCache(4);
+  assert.equal(spanCache.record({ ...base, guestRip: 0x5000n, spanLen: 8192 }), true);
+  assert.equal(spanCache.record({ ...base, guestRip: 0x6000n, spanLen: 65536 }), true);
+  assert.equal(spanCache.record({ ...base, guestRip: 0x7000n, spanLen: 65537 }), false);
+  assert.equal(spanCache.size, 2);
 });
