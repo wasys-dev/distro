@@ -241,7 +241,6 @@ import {
   read_user_memory,
   write_user_memory,
   clear_user_memory,
-  user_atomic_word,
 } from "./user-memory.ts";
 import {
   read_wasm_memories,
@@ -684,6 +683,29 @@ function user_imports({
 
     new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(0, value, true);
     return true;
+  }
+
+  let futex_i32_view_cache: Int32Array | null = null;
+  function resolve_futex_word(
+    uaddr: WasmAddress,
+  ): { view: Int32Array; index: number } | null {
+    const memory = context?.memory;
+    if (!memory) return null;
+    try {
+      const address = wasm_pointer_to_number(uaddr);
+      if (!address || address % 4 !== 0) return null;
+      refresh_memory_range(memory, uaddr, 4);
+      const buf = memory.buffer;
+      if (address + 4 > buf.byteLength) return null;
+      let view = futex_i32_view_cache;
+      if (!view || view.buffer !== buf || view.byteLength !== buf.byteLength) {
+        view = new Int32Array(buf);
+        futex_i32_view_cache = view;
+      }
+      return { view, index: address / 4 };
+    } catch {
+      return null;
+    }
   }
 
   function call_start(): void {
@@ -2408,25 +2430,25 @@ function user_imports({
       write: access.imports.write,
       write_zeroes: access.imports.write_zeroes,
       futex_atomic_op(oldval, uaddr, op, oparg) {
-        const word = context && user_atomic_word(context.memory, uaddr);
+        const word = resolve_futex_word(uaddr);
         if (!word) return -14; // bad address
 
         let old: number;
         switch (op) {
           case 0: // FUTEX_OP_SET
-            old = Atomics.exchange(word, 0, oparg);
+            old = Atomics.exchange(word.view, word.index, oparg);
             break;
           case 1: // FUTEX_OP_ADD
-            old = Atomics.add(word, 0, oparg);
+            old = Atomics.add(word.view, word.index, oparg);
             break;
           case 2: // FUTEX_OP_OR
-            old = Atomics.or(word, 0, oparg);
+            old = Atomics.or(word.view, word.index, oparg);
             break;
           case 3: // FUTEX_OP_ANDN
-            old = Atomics.and(word, 0, ~oparg);
+            old = Atomics.and(word.view, word.index, ~oparg);
             break;
           case 4: // FUTEX_OP_XOR
-            old = Atomics.xor(word, 0, oparg);
+            old = Atomics.xor(word.view, word.index, oparg);
             break;
           default:
             return -38; // function not implemented
@@ -2435,10 +2457,10 @@ function user_imports({
         return write_kernel_u32(oldval, old) ? 0 : -14; // bad address
       },
       futex_atomic_cmpxchg(oldval, uaddr, expected, replacement) {
-        const word = context && user_atomic_word(context.memory, uaddr);
+        const word = resolve_futex_word(uaddr);
         if (!word) return -14; // bad address
 
-        const old = Atomics.compareExchange(word, 0, expected, replacement);
+        const old = Atomics.compareExchange(word.view, word.index, expected, replacement);
         return write_kernel_u32(oldval, old) ? 0 : -14; // bad address
       },
       munmap(addr, len) {
